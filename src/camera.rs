@@ -2,7 +2,7 @@
 //! Nothing here saves or sends a frame.
 
 use crate::detect::Detector;
-use crate::face::{self, Sighting};
+use crate::face::Sighting;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -296,10 +296,7 @@ fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>) {
         if found.is_some() {
             shared.faces_found.fetch_add(1, Ordering::Relaxed);
         }
-        *shared.sighting.lock().unwrap() = found.map(|b| Sighting {
-            face: b.normalised(frame.width, frame.height),
-            skin: face::skin_tone(&frame.data, frame.width, frame.height, b),
-        });
+        *shared.sighting.lock().unwrap() = found.map(|f| Sighting::new(&frame, f));
     }
 }
 

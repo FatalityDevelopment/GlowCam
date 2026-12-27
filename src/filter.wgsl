@@ -4,12 +4,22 @@ struct Settings {
     look: vec4f,    // smoothing, face light, warmth, contrast
     extra: vec4f,   // glow, before/after split (0 = off), mirror, show mask
     texel: vec4f,   // 1/width, 1/height
+    eyes: vec4f,    // left eye, right eye
+    mouth: vec4f,   // left corner, right corner
+    fix: vec4f,     // eyes, teeth, spots
+    nose: vec4f,    // tip x, tip y
+    back: vec4f,    // 0 as it is, 1 blurred, 2 colour, 3 picture; then blur strength
+    back_colour: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> s: Settings;
 @group(0) @binding(1) var samp: sampler;
 @group(0) @binding(2) var src: texture_2d<f32>;
 @group(0) @binding(3) var soft: texture_2d<f32>;
+@group(0) @binding(4) var wide: texture_2d<f32>;
+@group(0) @binding(5) var person: texture_2d<f32>;
+@group(0) @binding(6) var blurred: texture_2d<f32>;
+@group(0) @binding(7) var backdrop: texture_2d<f32>;
 
 struct Out {
     @builtin(position) pos: vec4f,
@@ -74,6 +84,100 @@ fn skin_area(uv: vec2f, colour: vec3f) -> f32 {
     return face_area(uv) * (1.0 - smoothstep(0.035, 0.085, away));
 }
 
+// How far a point is from a feature, in its own size, following the tilt of the head.
+// 1 is the edge of an oval with these radii, given as a share of the feature's length.
+fn oval(uv: vec2f, centre: vec2f, a: vec2f, b: vec2f, radii: vec2f) -> f32 {
+    let along = (b - a) / s.texel.xy;
+    let size = max(length(along), 1.0);
+    let x = along / size;
+    let p = (uv - centre) / s.texel.xy;
+    return length(vec2f(dot(p, x), dot(p, vec2f(-x.y, x.x))) / (radii * size));
+}
+
+fn eye_area(uv: vec2f, radii: vec2f, up: f32) -> f32 {
+    let across = (s.eyes.zw - s.eyes.xy) / s.texel.xy;
+    let lift = vec2f(across.y, -across.x) * up * s.texel.xy;
+    let d = min(oval(uv, s.eyes.xy + lift, s.eyes.xy, s.eyes.zw, radii),
+        oval(uv, s.eyes.zw + lift, s.eyes.xy, s.eyes.zw, radii));
+    return (1.0 - smoothstep(0.75, 1.1, d)) * s.skin.z;
+}
+
+fn mouth_area(uv: vec2f, radii: vec2f) -> f32 {
+    let d = oval(uv, (s.mouth.xy + s.mouth.zw) * 0.5, s.mouth.xy, s.mouth.zw, radii);
+    return (1.0 - smoothstep(0.75, 1.1, d)) * s.skin.z;
+}
+
+// Skin colour averaged over a patch bigger than a spot. Only skin counts, so hair and eyes do not
+// leak in. The share that was skin is kept in alpha.
+fn patch_blur(uv: vec2f, dir: vec2f, first: bool) -> vec4f {
+    let step = s.face.z / s.texel.x * 0.022;
+    var sum = vec4f(0.0);
+    for (var i = -8; i <= 8; i++) {
+        let at = uv + dir * s.texel.xy * step * f32(i);
+        var c = textureSampleLevel(src, samp, at, 0.0);
+        if first {
+            let w = skin_area(at, c.rgb);
+            c = vec4f(c.rgb * w, w);
+        }
+        sum += c * exp(-f32(i * i) / 24.0);
+    }
+    return sum / 8.6;
+}
+
+@fragment
+fn wide_h(in: Out) -> @location(0) vec4f {
+    return patch_blur(in.uv, vec2f(1.0, 0.0), true);
+}
+
+@fragment
+fn wide_v(in: Out) -> @location(0) vec4f {
+    return patch_blur(in.uv, vec2f(0.0, 1.0), false);
+}
+
+// Blurs the background only: the person is left out, so no halo of them spreads behind.
+fn back_blur(uv: vec2f, dir: vec2f, first: bool) -> vec4f {
+    let step = mix(1.0, 7.0, s.back.y) / (s.texel.y * 720.0);
+    var sum = vec4f(0.0);
+    for (var i = -12; i <= 12; i++) {
+        let at = uv + dir * s.texel.xy * step * f32(i);
+        var c = textureSampleLevel(src, samp, at, 0.0);
+        if first {
+            let w = 1.0 - smoothstep(0.05, 0.5, textureSampleLevel(person, samp, at, 0.0).r) * 0.999;
+            c = vec4f(c.rgb * w, w);
+        }
+        sum += c * exp(-f32(i * i) / 60.0);
+    }
+    return sum / 13.7;
+}
+
+@fragment
+fn back_h(in: Out) -> @location(0) vec4f {
+    return back_blur(in.uv, vec2f(1.0, 0.0), true);
+}
+
+@fragment
+fn back_v(in: Out) -> @location(0) vec4f {
+    return back_blur(in.uv, vec2f(0.0, 1.0), false);
+}
+
+// The person outline is coarse. Nearby outline samples count more when their colour matches this
+// pixel, which pulls the edge onto the real edge in the picture.
+fn person_here(uv: vec2f, colour: vec3f) -> f32 {
+    let step = 0.5 / vec2f(textureDimensions(person));
+    var sum = 0.0;
+    var total = 0.0;
+    for (var y = -3; y <= 3; y++) {
+        for (var x = -3; x <= 3; x++) {
+            let at = uv + vec2f(f32(x), f32(y)) * step;
+            let d = textureSampleLevel(soft, samp, at, 0.0).rgb - colour;
+            let w = exp(-f32(x * x + y * y) / 7.0) * (exp(-dot(d, d) / 0.012) + 0.002);
+            sum += textureSampleLevel(person, samp, at, 0.0).r * w;
+            total += w;
+        }
+    }
+    return smoothstep(0.3, 0.7, sum / total);
+}
+
 @fragment
 fn finish(in: Out) -> @location(0) vec4f {
     var uv = in.uv;
@@ -89,15 +193,72 @@ fn finish(in: Out) -> @location(0) vec4f {
         + textureSampleLevel(src, samp, uv + t * vec2f(-1.0, -1.0), 0.0).rgb) * 0.25;
     let detail = original - near;
 
-    let skin = skin_area(uv, base);
+    let eye = eye_area(uv, vec2f(0.25, 0.14), 0.0);
+    let mouth = mouth_area(uv, vec2f(0.56, 0.3));
+    let skin = skin_area(uv, base) * (1.0 - eye) * (1.0 - mouth * 0.8);
     var c = mix(original, base + detail * s.skin.w, skin * s.look.x);
 
+    // Spots: small places redder or darker than the skin around them. Brows, eyes, nostrils and
+    // lips are kept out, and so is anything much darker than a spot.
+    let around = textureSampleLevel(wide, samp, uv, 0.0);
+    if s.fix.z > 0.0 && around.a > 0.02 {
+        let clear = around.rgb / around.a;
+        // The soft picture has already half hidden the spot, so it is measured nearer the original.
+        let local = mix(near, base, 0.4);
+        let darker = luma(clear) - luma(local);
+        let redder = chroma(local).y - chroma(clear).y;
+        let nostrils = 1.0 - smoothstep(0.7, 1.1,
+            oval(uv, s.nose.xy, s.eyes.xy, s.eyes.zw, vec2f(0.32, 0.22)));
+        let brows = eye_area(uv, vec2f(0.42, 0.26), 0.2);
+        let keep = max(max(nostrils, brows), max(eye, mouth));
+        let spot = smoothstep(0.018, 0.045, max(redder * 1.6, darker * 0.8))
+            * (1.0 - smoothstep(0.18, 0.28, darker))
+            * smoothstep(0.25, 0.6, around.a) * face_area(uv) * (1.0 - keep);
+        // Little of the detail returns here, or the spot's outline would stay as a ring.
+        c = mix(c, clear + detail * s.skin.w * 0.25, spot * s.fix.z);
+    }
+
+    // 0 is grey and 1 is this person's skin colour, so whites are found in any light.
+    let tone = s.skin.xy - 0.5;
+    let skinness = dot(chroma(original) - 0.5, tone) / max(dot(tone, tone), 0.0005);
+    if s.fix.x > 0.0 {
+        let k = eye * s.fix.x;
+        let white = (1.0 - smoothstep(0.35, 0.8, skinness)) * smoothstep(0.2, 0.45, luma(base));
+        c = mix(c, vec3f(luma(c)), k * white * 0.45);
+        c += c * (1.0 - c) * k * white * 0.7 + detail * k;
+    }
+    if s.fix.y > 0.0 {
+        // Teeth are less red than skin, unlike lips, and not dark, unlike the inside of the mouth.
+        let paler = s.skin.y - chroma(original).y;
+        let tooth = mouth_area(uv, vec2f(0.48, 0.24)) * smoothstep(0.015, 0.045, paler)
+            * smoothstep(0.2, 0.4, luma(original)) * s.fix.y;
+        c = mix(c, vec3f(luma(c)), tooth * 0.7);
+        c += c * (1.0 - c) * tooth * 0.4;
+    }
+
     // Face light: lifts the midtones and leaves black and white where they are.
-    let lift = s.look.y * 0.45 * face_area(uv);
+    // Only on the face itself, or the wall beside the jaw would glow.
+    let away = length(chroma(base) - s.skin.xy);
+    let lit = max(1.0 - smoothstep(0.05, 0.11, away), max(eye, mouth));
+    let lift = s.look.y * 0.45 * face_area(uv) * lit;
     c += c * (1.0 - c) * lift;
 
+    var here = 1.0;
+    if s.back.x > 0.5 {
+        here = person_here(uv, original);
+        var behind = s.back_colour.rgb;
+        if s.back.x < 1.5 {
+            let b = textureSampleLevel(blurred, samp, uv, 0.0);
+            behind = b.rgb / max(b.a, 0.0001);
+        } else if s.back.x > 2.5 {
+            // Not mirrored, so writing in the picture stays readable.
+            behind = textureSampleLevel(backdrop, samp, in.uv, 0.0).rgb;
+        }
+        c = mix(behind, c, here);
+    }
+
     // Glow: a little of the soft picture, screened over the bright parts.
-    let bloom = base * smoothstep(0.45, 1.0, luma(base)) * s.extra.x * 0.5;
+    let bloom = base * smoothstep(0.45, 1.0, luma(base)) * s.extra.x * 0.5 * here;
     c = 1.0 - (1.0 - clamp(c, vec3f(0.0), vec3f(1.0))) * (1.0 - bloom);
 
     c *= vec3f(1.0 + s.look.z * 0.08, 1.0, 1.0 - s.look.z * 0.1);

@@ -1,23 +1,46 @@
 //! A drawn stand-in for the webcam, so the look can be worked on and tested without a person.
 
 use crate::camera::Frame;
-use crate::face::{self, FaceBox, Sighting};
+use crate::face::{FaceBox, Found, Points, Sighting};
 
 pub const WIDTH: u32 = 1280;
 pub const HEIGHT: u32 = 720;
 const FACE: FaceBox = FaceBox { x: 490.0, y: 205.0, w: 300.0, h: 350.0 };
 
+pub const POINTS: Points = [[575.0, 300.0], [705.0, 300.0], [640.0, 385.0], [594.0, 455.0], [686.0, 455.0]];
+
 /// Patches the tests measure: left, top, right, bottom.
 #[cfg(test)]
 pub const CHEEK: [u32; 4] = [530, 370, 580, 410];
+#[cfg(test)]
+pub const EYE_WHITE: [u32; 4] = [552, 297, 560, 303];
+#[cfg(test)]
+pub const TEETH: [u32; 4] = [622, 452, 658, 458];
+#[cfg(test)]
+pub const LIP: [u32; 4] = [630, 463, 650, 467];
+#[cfg(test)]
+pub const SPOT: [u32; 4] = [557, 387, 563, 393];
+#[cfg(test)]
+pub const SHIRT: [u32; 4] = [600, 660, 680, 710];
 #[cfg(test)]
 pub const WALL: [u32; 4] = [60, 60, 200, 200];
 #[cfg(test)]
 pub const EYE: [u32; 4] = [552, 296, 598, 304];
 
 pub fn sighting() -> Sighting {
-    let f = frame(0);
-    Sighting { face: FACE.normalised(WIDTH, HEIGHT), skin: face::skin_tone(&f.data, WIDTH, HEIGHT, FACE) }
+    Sighting::new(&frame(0), Found { face: FACE, points: POINTS })
+}
+
+/// Who is person and who is background, at the size a background model would give: 255 is person.
+pub fn person() -> (u32, u32, Vec<u8>) {
+    let (w, h) = (256, 144);
+    let at = |i: u32| {
+        let (x, y) = ((i % w) as f32 * 5.0 + 2.5, (i / w) as f32 * 5.0 + 2.5);
+        let neck = (565.0..715.0).contains(&x) && (500.0..640.0).contains(&y);
+        let body = oval(x, y, 640.0, 330.0, 195.0, 235.0) < 1.0 || oval(x, y, 640.0, 860.0, 360.0, 250.0) < 1.0;
+        if neck || body { 255 } else { 0 }
+    };
+    (w, h, (0..w * h).map(at).collect())
 }
 
 pub fn frame(seq: u64) -> Frame {
@@ -53,6 +76,9 @@ fn pixel(x: f32, y: f32, noise: f32) -> [f32; 3] {
         if oval(x, y, ex, 266.0, 38.0, 6.0) < 1.0 {
             return grain([70.0, 48.0, 38.0], 14.0);
         }
+    }
+    if oval(x, y, 640.0, 455.0, 32.0, 6.0) < 1.0 {
+        return grain([214.0, 200.0, 164.0], 6.0);
     }
     if oval(x, y, 640.0, 455.0, 46.0, 15.0) < 1.0 {
         return grain([176.0, 84.0, 88.0], 8.0);

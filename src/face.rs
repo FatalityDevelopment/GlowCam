@@ -1,5 +1,7 @@
 //! Where the face is and what colour its skin is, steadied between frames.
 
+use crate::camera::Frame;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FaceBox {
     pub x: f32,
@@ -8,24 +10,46 @@ pub struct FaceBox {
     pub h: f32,
 }
 
-impl FaceBox {
-    /// Pixels to 0..1 of the picture.
-    pub fn normalised(self, width: u32, height: u32) -> Self {
-        let (w, h) = (width as f32, height as f32);
-        Self { x: self.x / w, y: self.y / h, w: self.w / w, h: self.h / h }
+/// Left eye, right eye, nose tip, left and right corner of the mouth, as seen in the picture.
+pub type Points = [[f32; 2]; 5];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Found {
+    pub face: FaceBox,
+    pub points: Points,
+}
+
+impl Found {
+    pub fn scaled(self, x: f32, y: f32) -> Self {
+        let f = self.face;
+        Self {
+            face: FaceBox { x: f.x * x, y: f.y * y, w: f.w * x, h: f.h * y },
+            points: self.points.map(|p| [p[0] * x, p[1] * y]),
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sighting {
+    /// All positions are 0..1 of the picture.
     pub face: FaceBox,
+    pub points: Points,
     /// Cb and Cr, 0..1, with 0.5 as neutral.
     pub skin: [f32; 2],
 }
 
+impl Sighting {
+    /// From a face found in pixels of this frame.
+    pub fn new(frame: &Frame, found: Found) -> Self {
+        let (w, h) = (frame.width, frame.height);
+        let Found { face, points } = found.scaled(1.0 / w as f32, 1.0 / h as f32);
+        Self { face, points, skin: skin_tone(&frame.data, w, h, found.face) }
+    }
+}
+
 /// Middle Cb and Cr of the cheeks and nose. Measuring the person in front of the camera, rather
 /// than using a fixed idea of "skin colour", is what makes this work for every skin tone.
-pub fn skin_tone(bgra: &[u8], width: u32, height: u32, face: FaceBox) -> [f32; 2] {
+fn skin_tone(bgra: &[u8], width: u32, height: u32, face: FaceBox) -> [f32; 2] {
     let (mut cb, mut cr) = (Vec::new(), Vec::new());
     for row in 0..12 {
         for col in 0..16 {
@@ -71,7 +95,10 @@ impl Steady {
             self.current = Some(match self.current {
                 Some(old) if self.presence > 0.05 => {
                     let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
-                    let (f, s) = (ease(0.07), ease(0.5));
+                    // Small wobbles are smoothed out; a real move is followed almost at once.
+                    let moved = (new.face.x - old.face.x).hypot(new.face.y - old.face.y);
+                    let far = moved / new.face.w.max(0.01);
+                    let (f, s) = (ease(0.07 / (1.0 + 20.0 * far)), ease(0.5));
                     Sighting {
                         face: FaceBox {
                             x: mix(old.face.x, new.face.x, f),
@@ -79,6 +106,9 @@ impl Steady {
                             w: mix(old.face.w, new.face.w, f),
                             h: mix(old.face.h, new.face.h, f),
                         },
+                        points: std::array::from_fn(|i| {
+                            std::array::from_fn(|k| mix(old.points[i][k], new.points[i][k], f))
+                        }),
                         skin: [mix(old.skin[0], new.skin[0], s), mix(old.skin[1], new.skin[1], s)],
                     }
                 }
@@ -94,7 +124,7 @@ mod tests {
     use super::*;
 
     fn at(x: f32) -> Sighting {
-        Sighting { face: FaceBox { x, y: 0.2, w: 0.3, h: 0.4 }, skin: [0.45, 0.6] }
+        Sighting { face: FaceBox { x, y: 0.2, w: 0.3, h: 0.4 }, points: [[x; 2]; 5], skin: [0.45, 0.6] }
     }
 
     #[test]

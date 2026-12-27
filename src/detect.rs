@@ -1,7 +1,7 @@
 //! Finds the face with YuNet, a small open model from OpenCV that is built into the app.
 
 use crate::camera::Frame;
-use crate::face::FaceBox;
+use crate::face::{FaceBox, Found};
 use std::sync::Arc;
 use tract_onnx::prelude::*;
 
@@ -30,16 +30,16 @@ impl Detector {
     }
 
     /// The largest face, in pixels of the frame.
-    pub fn largest(&self, frame: &Frame) -> TractResult<Option<FaceBox>> {
+    pub fn largest(&self, frame: &Frame) -> TractResult<Option<Found>> {
         let (input, scale) = shrink(frame);
         let input = Tensor::from_shape(&[1, 3, HEIGHT, WIDTH], &input)?;
         let out = self.model.run(tvec!(input.into()))?;
 
         // Outputs come in threes, one per stride: class, objectness, box, then landmarks.
-        let mut best: Option<FaceBox> = None;
+        let mut best: Option<Found> = None;
         for (i, stride) in STRIDES.into_iter().enumerate() {
             let read = |n: usize| out[n * 3 + i].to_plain_array_view::<f32>();
-            let (class, object, boxes) = (read(0)?, read(1)?, read(2)?);
+            let (class, object, boxes, marks) = (read(0)?, read(1)?, read(2)?, read(3)?);
             let columns = WIDTH / stride;
             for cell in 0..columns * (HEIGHT / stride) {
                 let (c, o) = (class[[0, cell, 0]].clamp(0.0, 1.0), object[[0, cell, 0]].clamp(0.0, 1.0));
@@ -50,12 +50,18 @@ impl Detector {
                 let cx = ((cell % columns) as f32 + boxes[[0, cell, 0]]) * s;
                 let cy = ((cell / columns) as f32 + boxes[[0, cell, 1]]) * s;
                 let (w, h) = (boxes[[0, cell, 2]].exp() * s, boxes[[0, cell, 3]].exp() * s);
-                if best.is_none_or(|b| w * h > b.w * b.h) {
-                    best = Some(FaceBox { x: cx - w / 2.0, y: cy - h / 2.0, w, h });
+                if best.is_none_or(|b| w * h > b.face.w * b.face.h) {
+                    let points = std::array::from_fn(|p| {
+                        [
+                            ((cell % columns) as f32 + marks[[0, cell, p * 2]]) * s,
+                            ((cell / columns) as f32 + marks[[0, cell, p * 2 + 1]]) * s,
+                        ]
+                    });
+                    best = Some(Found { face: FaceBox { x: cx - w / 2.0, y: cy - h / 2.0, w, h }, points });
                 }
             }
         }
-        Ok(best.map(|b| FaceBox { x: b.x * scale, y: b.y * scale, w: b.w * scale, h: b.h * scale }))
+        Ok(best.map(|b| b.scaled(scale, scale)))
     }
 }
 
@@ -100,7 +106,13 @@ mod tests {
 
     #[test]
     fn finds_the_drawn_face_where_it_is() {
-        let found = Detector::new().unwrap().largest(&demo::frame(1)).unwrap().expect("a face");
+        let Found { face: found, points } =
+            Detector::new().unwrap().largest(&demo::frame(1)).unwrap().expect("a face");
+        for (point, drawn) in points.iter().zip(demo::POINTS) {
+            let off = (point[0] - drawn[0]).hypot(point[1] - drawn[1]);
+            // A drawing is not a real face, so this only checks each point is the right feature.
+            assert!(off < 40.0, "{point:?} should be near {drawn:?}");
+        }
         let (cx, cy) = (found.x + found.w / 2.0, found.y + found.h / 2.0);
         assert!((cx - 640.0).abs() < 40.0 && (cy - 370.0).abs() < 60.0, "{found:?}");
         assert!(found.w > 180.0 && found.w < 420.0, "{found:?}");

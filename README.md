@@ -5,7 +5,7 @@ A webcam studio for Windows: live face filters and camera controls, all on your 
 ## Works now
 - Live preview with the camera's own controls (exposure, white balance and so on)
 - Smooth motion: keeps 30 fps in a dim room
-- Filters on the graphics card: skin smoothing, face light, glow, warmth, contrast
+- Filters on the graphics card: skin smoothing, spot removal, brighter eyes, whiter teeth, face light, glow, warmth, contrast
 - Before / after divider, mirror, and a view of what counts as skin
 
 ## Face tracking
@@ -18,9 +18,11 @@ cargo run --release                # the app
 cargo run --release -- --demo      # a drawn face instead of the camera
 cargo run --release -- --selftest  # camera and speed numbers, written to glowcam-selftest.txt
 cargo test --release
+cargo test --release -- --ignored --nocapture  # speed, and sample pictures in target/looks
 ```
 
 ## Next
-1. Eyes, teeth and makeup
-2. Background blur and replacement
+1. Finding the person, so the background can be blurred, coloured or replaced on the real camera
+   (the drawing part is done; try it with `--demo`)
+2. Makeup
 3. A virtual camera, so Zoom and Discord can use the picture

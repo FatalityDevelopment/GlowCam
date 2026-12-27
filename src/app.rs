@@ -2,7 +2,7 @@
 
 use crate::camera::{Camera, Command, Control, SMOOTH_EXPOSURE};
 use crate::face::{Sighting, Steady};
-use crate::filter::{Filter, Look};
+use crate::filter::{Back, Filter, Look};
 use crate::demo;
 use eframe::egui::{self, Color32, RichText, Slider};
 use eframe::{egui_wgpu, wgpu};
@@ -20,6 +20,14 @@ pub struct App {
     last_seq: u64,
     last_frame: Instant,
     fps: f32,
+    backdrop: Backdrop,
+}
+
+/// The picture shown behind you.
+#[derive(Default)]
+struct Backdrop {
+    name: String,
+    problem: String,
 }
 
 impl App {
@@ -36,11 +44,13 @@ impl App {
             last_seq: 0,
             last_frame: Instant::now(),
             fps: 0.0,
+            backdrop: Backdrop::default(),
         };
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         if demo_mode {
             app.demo_face = Some(demo::sighting());
             app.show(&demo::frame(1));
+            app.filter.set_person(&app.render.device, &app.render.queue, &demo::person());
         } else {
             let ctx = cc.egui_ctx.clone();
             app.camera = Some(Camera::open(move || ctx.request_repaint()));
@@ -80,6 +90,59 @@ impl App {
         self.filter.render(&self.render.device, &self.render.queue, &self.look, face, presence);
     }
 
+    /// Loads a picture and crops it to the camera's shape.
+    fn load_backdrop(&mut self, path: &std::path::Path) {
+        let (w, h) = self.filter.result().map_or((1280, 720), |(_, size)| size);
+        match image::open(path) {
+            Ok(picture) => {
+                let fitted = picture.resize_to_fill(w, h, image::imageops::FilterType::Triangle).into_rgba8();
+                self.filter.set_backdrop(&self.render.device, &self.render.queue, w, h, &fitted);
+                self.backdrop.name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                self.backdrop.problem.clear();
+                self.look.back = Back::Picture;
+            }
+            Err(_) => self.backdrop.problem = "That file could not be opened. Use a JPG or PNG picture.".into(),
+        }
+    }
+
+    fn background(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Background");
+        let mut choose = false;
+        ui.horizontal(|ui| {
+            for (name, back) in
+                [("Real", Back::Real), ("Blur", Back::Blur), ("Colour", Back::Colour), ("Picture", Back::Picture)]
+            {
+                if ui.selectable_label(self.look.back == back, name).clicked() {
+                    choose = back == Back::Picture && self.backdrop.name.is_empty();
+                    if !choose {
+                        self.look.back = back;
+                    }
+                }
+            }
+        });
+        match self.look.back {
+            Back::Blur => amount(ui, "Blur", &mut self.look.back_blur, 0.0),
+            Back::Colour => {
+                ui.color_edit_button_rgb(&mut self.look.back_colour);
+            }
+            Back::Picture => {
+                ui.horizontal(|ui| {
+                    choose |= ui.button("Choose picture").clicked();
+                    ui.add(egui::Label::new(&self.backdrop.name).truncate());
+                });
+            }
+            Back::Real => {}
+        }
+        if !self.backdrop.problem.is_empty() {
+            ui.colored_label(Color32::from_rgb(240, 140, 120), &self.backdrop.problem);
+        }
+        if choose {
+            if let Some(path) = rfd::FileDialog::new().add_filter("Pictures", &["jpg", "jpeg", "png"]).pick_file() {
+                self.load_backdrop(&path);
+            }
+        }
+    }
+
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -93,14 +156,7 @@ impl App {
         ui.horizontal(|ui| {
             for (name, preset) in [("Natural", Look::NATURAL), ("Soft", Look::SOFT), ("Studio", Look::STUDIO)] {
                 if ui.button(name).clicked() {
-                    let l = self.look;
-                    self.look = Look {
-                        mirror: l.mirror,
-                        split: l.split,
-                        split_at: l.split_at,
-                        show_mask: l.show_mask,
-                        ..preset
-                    };
+                    self.look = self.look.restyled(preset);
                 }
             }
         });
@@ -111,6 +167,10 @@ impl App {
             section(ui, "Skin");
             amount(ui, "Smoothing", &mut look.smoothing, 0.0);
             amount(ui, "Keep texture", &mut look.texture, 0.0);
+            amount(ui, "Remove spots", &mut look.spots, 0.0);
+            section(ui, "Eyes and teeth");
+            amount(ui, "Brighten eyes", &mut look.eyes, 0.0);
+            amount(ui, "Whiten teeth", &mut look.teeth, 0.0);
             section(ui, "Light and colour");
             amount(ui, "Face light", &mut look.light, 0.0);
             amount(ui, "Glow", &mut look.glow, 0.0);
@@ -118,6 +178,11 @@ impl App {
             amount(ui, "Contrast", &mut look.contrast, 0.0);
         });
 
+        if self.filter.has_person() {
+            self.background(ui);
+        }
+
+        let look = &mut self.look;
         section(ui, "View");
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut look.mirror, "Mirror");

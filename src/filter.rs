@@ -5,10 +5,21 @@ use crate::face::Sighting;
 use eframe::wgpu;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Back {
+    Real,
+    Blur,
+    Colour,
+    Picture,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
     pub on: bool,
     pub smoothing: f32,
     pub texture: f32,
+    pub spots: f32,
+    pub eyes: f32,
+    pub teeth: f32,
     pub light: f32,
     pub glow: f32,
     pub warmth: f32,
@@ -17,6 +28,9 @@ pub struct Look {
     pub split: bool,
     pub split_at: f32,
     pub show_mask: bool,
+    pub back: Back,
+    pub back_blur: f32,
+    pub back_colour: [f32; 3],
 }
 
 impl Look {
@@ -24,6 +38,9 @@ impl Look {
         on: true,
         smoothing: 0.6,
         texture: 0.7,
+        spots: 0.5,
+        eyes: 0.25,
+        teeth: 0.25,
         light: 0.3,
         glow: 0.1,
         warmth: 0.1,
@@ -32,10 +49,16 @@ impl Look {
         split: false,
         split_at: 0.5,
         show_mask: false,
+        back: Back::Real,
+        back_blur: 0.5,
+        back_colour: [0.0, 0.69, 0.25],
     };
     pub const SOFT: Self = Self {
         smoothing: 0.85,
         texture: 0.5,
+        spots: 0.8,
+        eyes: 0.45,
+        teeth: 0.4,
         light: 0.5,
         glow: 0.35,
         warmth: 0.25,
@@ -45,6 +68,9 @@ impl Look {
     pub const STUDIO: Self = Self {
         smoothing: 0.7,
         texture: 0.8,
+        spots: 0.7,
+        eyes: 0.5,
+        teeth: 0.5,
         light: 0.6,
         glow: 0.05,
         warmth: 0.0,
@@ -52,8 +78,23 @@ impl Look {
         ..Self::NATURAL
     };
 
+    /// Another preset's look, keeping how the picture is shown and the background.
+    pub fn restyled(self, preset: Self) -> Self {
+        Self {
+            on: self.on,
+            mirror: self.mirror,
+            split: self.split,
+            split_at: self.split_at,
+            show_mask: self.show_mask,
+            back: self.back,
+            back_blur: self.back_blur,
+            back_colour: self.back_colour,
+            ..preset
+        }
+    }
+
     /// Must match `Settings` in filter.wgsl.
-    fn uniform(&self, face: Option<Sighting>, presence: f32, w: u32, h: u32) -> [f32; 20] {
+    fn uniform(&self, face: Option<Sighting>, presence: f32, w: u32, h: u32) -> [f32; SETTINGS] {
         let k = if self.on { 1.0 } else { 0.0 };
         let flag = |b: bool| if b { 1.0 } else { 0.0 };
         let (f, skin) = face.map_or(([0.5, 0.5, 0.2, 0.3], [0.5, 0.5]), |s| {
@@ -61,6 +102,8 @@ impl Look {
             let b = s.face;
             ([b.x + b.w * 0.5, b.y + b.h * 0.48, b.w * 0.62, b.h * 0.64], s.skin)
         });
+        let p = face.map_or([[0.0; 2]; 5], |s| s.points);
+        let [r, g, b] = self.back_colour;
         let presence = if face.is_some() { presence } else { 0.0 };
         [
             f[0], f[1], f[2], f[3],
@@ -69,27 +112,42 @@ impl Look {
             self.glow * k, if self.split { self.split_at.max(0.001) } else { 0.0 },
             flag(self.mirror), flag(self.show_mask),
             1.0 / w as f32, 1.0 / h as f32, 0.0, 0.0,
+            p[0][0], p[0][1], p[1][0], p[1][1],
+            p[3][0], p[3][1], p[4][0], p[4][1],
+            self.eyes * k, self.teeth * k, self.spots * k, 0.0,
+            p[2][0], p[2][1], 0.0, 0.0,
+            if self.on { self.back as u8 as f32 } else { 0.0 }, self.back_blur, 0.0, 0.0,
+            r, g, b, 0.0,
         ]
     }
 }
 
+const SETTINGS: usize = 44;
+const PASSES: [&str; 7] = ["blur_h", "blur_v", "wide_h", "wide_v", "back_h", "back_v", "finish"];
+
 struct Pictures {
     size: (u32, u32),
     source: wgpu::Texture,
-    half_a: wgpu::TextureView,
-    half_b: wgpu::TextureView,
+    source_view: wgpu::TextureView,
+    half: [wgpu::TextureView; 2],
+    wide: [wgpu::TextureView; 2],
+    blurred: [wgpu::TextureView; 2],
     #[cfg_attr(not(test), allow(dead_code))]
     result: wgpu::Texture,
     result_view: wgpu::TextureView,
-    groups: [wgpu::BindGroup; 3],
 }
 
 pub struct Filter {
     layout: wgpu::BindGroupLayout,
-    pipelines: [wgpu::RenderPipeline; 3],
+    pipelines: [wgpu::RenderPipeline; 7],
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
     pictures: Option<Pictures>,
+    /// The person outline and the backdrop picture. One pixel each until they are set.
+    person: wgpu::Texture,
+    backdrop: wgpu::Texture,
+    has_person: bool,
+    groups: Option<[wgpu::BindGroup; 7]>,
 }
 
 impl Filter {
@@ -126,6 +184,10 @@ impl Filter {
                 },
                 picture(2),
                 picture(3),
+                picture(4),
+                picture(5),
+                picture(6),
+                picture(7),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -133,7 +195,7 @@ impl Filter {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipelines = ["blur_h", "blur_v", "finish"].map(|entry| {
+        let pipelines = PASSES.map(|entry| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
@@ -150,7 +212,7 @@ impl Filter {
                     module: &shader,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+                    targets: &[Some(format_of(entry).into())],
                 }),
                 multiview_mask: None,
                 cache: None,
@@ -161,7 +223,7 @@ impl Filter {
             pipelines,
             uniform: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("filter settings"),
-                size: 80,
+                size: SETTINGS as u64 * 4,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
@@ -171,6 +233,10 @@ impl Filter {
                 ..Default::default()
             }),
             pictures: None,
+            person: texture(device, 1, 1, wgpu::TextureFormat::R8Unorm, wgpu::TextureUsages::COPY_DST),
+            backdrop: texture(device, 1, 1, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::COPY_DST),
+            has_person: false,
+            groups: None,
         }
     }
 
@@ -179,24 +245,36 @@ impl Filter {
         let size = (frame.width, frame.height);
         let remade = self.pictures.as_ref().is_none_or(|p| p.size != size);
         if remade {
-            self.pictures = Some(self.make_pictures(device, size));
+            self.pictures = Some(make_pictures(device, size));
+            self.groups = None;
         }
-        let source = &self.pictures.as_ref().unwrap().source;
-        queue.write_texture(
-            source.as_image_copy(),
-            &frame.data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(size.0 * 4),
-                rows_per_image: None,
-            },
-            source.size(),
-        );
+        write(queue, &self.pictures.as_ref().unwrap().source, &frame.data);
         remade
     }
 
+    /// Where the person is: one byte per pixel, 255 for person. Any size will do.
+    pub fn set_person(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, (w, h, mask): &(u32, u32, Vec<u8>)) {
+        if (self.person.width(), self.person.height()) != (*w, *h) {
+            self.person = texture(device, *w, *h, wgpu::TextureFormat::R8Unorm, wgpu::TextureUsages::COPY_DST);
+            self.groups = None;
+        }
+        write(queue, &self.person, mask);
+        self.has_person = true;
+    }
+
+    pub fn has_person(&self) -> bool {
+        self.has_person
+    }
+
+    /// The picture shown behind the person: RGBA, already cropped to the camera's shape.
+    pub fn set_backdrop(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, w: u32, h: u32, rgba: &[u8]) {
+        self.backdrop = texture(device, w, h, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::COPY_DST);
+        write(queue, &self.backdrop, rgba);
+        self.groups = None;
+    }
+
     pub fn render(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         look: &Look,
@@ -204,13 +282,26 @@ impl Filter {
         presence: f32,
     ) {
         let Some(p) = &self.pictures else { return };
+        let groups = self.groups.get_or_insert_with(|| {
+            make_groups(device, &self.layout, &self.uniform, &self.sampler, p, &self.person, &self.backdrop)
+        });
+        // Without an outline there is nothing to cut out, so the real background stays.
+        let look = &Look { back: if self.has_person { look.back } else { Back::Real }, ..*look };
         let settings = look.uniform(face, presence, p.size.0, p.size.1);
         let bytes: Vec<u8> = settings.iter().flat_map(|v| v.to_ne_bytes()).collect();
         queue.write_buffer(&self.uniform, 0, &bytes);
 
         let mut encoder = device.create_command_encoder(&Default::default());
-        let targets = [&p.half_a, &p.half_b, &p.result_view];
-        for ((pipeline, group), view) in self.pipelines.iter().zip(&p.groups).zip(targets) {
+        let targets =
+            [&p.half[0], &p.half[1], &p.wide[0], &p.wide[1], &p.blurred[0], &p.blurred[1], &p.result_view];
+        let skip = |name: &str| {
+            (name.starts_with("wide") && (!look.on || look.spots <= 0.0))
+                || (name.starts_with("back") && (!look.on || look.back != Back::Blur))
+        };
+        for (((name, pipeline), group), view) in PASSES.iter().zip(&self.pipelines).zip(groups).zip(targets) {
+            if skip(name) {
+                continue;
+            }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
@@ -224,7 +315,7 @@ impl Filter {
                 ..Default::default()
             });
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group, &[]);
+            pass.set_bind_group(0, &*group, &[]);
             pass.draw(0..3, 0..1);
         }
         queue.submit([encoder.finish()]);
@@ -233,47 +324,102 @@ impl Filter {
     pub fn result(&self) -> Option<(&wgpu::TextureView, (u32, u32))> {
         self.pictures.as_ref().map(|p| (&p.result_view, p.size))
     }
+}
 
-    fn make_pictures(&self, device: &wgpu::Device, (w, h): (u32, u32)) -> Pictures {
-        let make = |w, h, format, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: usage | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            })
-        };
-        let target = wgpu::TextureUsages::RENDER_ATTACHMENT;
-        let out = wgpu::TextureFormat::Rgba8Unorm;
-        let source = make(w, h, wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureUsages::COPY_DST);
-        let source_view = source.create_view(&Default::default());
-        let half = || make(w.div_ceil(2), h.div_ceil(2), out, target).create_view(&Default::default());
-        let (half_a, half_b) = (half(), half());
-        let result = make(w, h, out, target | wgpu::TextureUsages::COPY_SRC);
-        let result_view = result.create_view(&Default::default());
-        let group = |src, soft| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(src) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(soft) },
-                ],
-            })
-        };
-        let groups =
-            [group(&source_view, &source_view), group(&half_a, &source_view), group(&source_view, &half_b)];
-        Pictures { size: (w, h), source, half_a, half_b, result, result_view, groups }
+/// The weighted blurs keep a share in alpha and divide by it later, which needs the extra precision.
+fn format_of(pass: &str) -> wgpu::TextureFormat {
+    if pass.starts_with("wide") || pass.starts_with("back") {
+        wgpu::TextureFormat::Rgba16Float
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
     }
+}
+
+fn texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: usage | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    })
+}
+
+fn write(queue: &wgpu::Queue, to: &wgpu::Texture, bytes: &[u8]) {
+    let pixel = to.format().block_copy_size(None).expect("a plain colour format");
+    let layout = wgpu::TexelCopyBufferLayout {
+        offset: 0,
+        bytes_per_row: Some(to.width() * pixel),
+        rows_per_image: None,
+    };
+    queue.write_texture(to.as_image_copy(), bytes, layout, to.size());
+}
+
+fn make_pictures(device: &wgpu::Device, (w, h): (u32, u32)) -> Pictures {
+    let target = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    let pair = |pass, shrink: u32| {
+        [(); 2].map(|()| {
+            texture(device, w.div_ceil(shrink), h.div_ceil(shrink), format_of(pass), target)
+                .create_view(&Default::default())
+        })
+    };
+    let source = texture(device, w, h, wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureUsages::COPY_DST);
+    let result = texture(device, w, h, format_of("finish"), target | wgpu::TextureUsages::COPY_SRC);
+    Pictures {
+        size: (w, h),
+        source_view: source.create_view(&Default::default()),
+        source,
+        half: pair("blur", 2),
+        wide: pair("wide", 4),
+        blurred: pair("back", 4),
+        result_view: result.create_view(&Default::default()),
+        result,
+    }
+}
+
+fn make_groups(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform: &wgpu::Buffer,
+    sampler: &wgpu::Sampler,
+    p: &Pictures,
+    person: &wgpu::Texture,
+    backdrop: &wgpu::Texture,
+) -> [wgpu::BindGroup; 7] {
+    let source = &p.source_view;
+    let (person, backdrop) =
+        (person.create_view(&Default::default()), backdrop.create_view(&Default::default()));
+    // A pass may not read what it draws into, so each one gets the source where it needs nothing.
+    let group = |src, soft, wide, blurred| {
+        let views = [src, soft, wide, &person, blurred, &backdrop];
+        let mut entries = vec![
+            wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+        ];
+        entries.extend(views.into_iter().zip(2..).map(|(view, binding)| wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::TextureView(view),
+        }));
+        device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries })
+    };
+    [
+        group(source, source, source, source),
+        group(&p.half[0], source, source, source),
+        group(&p.half[1], source, source, source),
+        group(&p.wide[0], source, source, source),
+        group(source, source, source, source),
+        group(&p.blurred[0], source, source, source),
+        group(source, &p.half[1], &p.wide[1], &p.blurred[1]),
+    ]
 }
 
 /// A graphics device with no window, for tests and `--selftest`.
@@ -309,6 +455,8 @@ mod tests {
         let frame = demo::frame(1);
         let mut filter = Filter::new(&device);
         filter.upload(&device, &queue, &frame);
+        filter.set_person(&device, &queue, &demo::person());
+        filter.set_backdrop(&device, &queue, 2, 1, &[200, 40, 40, 255, 40, 40, 200, 255]);
         filter.render(&device, &queue, look, face, 1.0);
 
         let (w, h) = (frame.width, frame.height);
@@ -351,6 +499,9 @@ mod tests {
         Look {
             smoothing: 1.0,
             texture: 0.0,
+            spots: 0.0,
+            eyes: 0.0,
+            teeth: 0.0,
             light: 0.0,
             glow: 0.0,
             warmth: 0.0,
@@ -403,6 +554,104 @@ mod tests {
         assert!(sum / count < 3.0, "the eye changed by {} on average", sum / count);
     }
 
+    /// Average red, green and blue of a patch.
+    fn colour(data: &[u8], w: u32, [x0, y0, x1, y1]: [u32; 4]) -> [f32; 3] {
+        let mut sum = [0.0; 3];
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y * w + x) * 4) as usize;
+                for (k, total) in sum.iter_mut().enumerate() {
+                    *total += f32::from(data[i + 2 - k]);
+                }
+            }
+        }
+        sum.map(|v| v / ((x1 - x0) * (y1 - y0)) as f32)
+    }
+
+    fn spread(c: [f32; 3]) -> f32 {
+        c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+    }
+
+    fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
+        a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+    }
+
+    fn plain() -> Look {
+        Look { smoothing: 0.0, ..only_smoothing() }
+    }
+
+    #[test]
+    fn teeth_get_whiter_and_lips_stay() {
+        let (frame, out) = draw(&Look { teeth: 1.0, ..plain() }, Some(demo::sighting()));
+        let w = frame.width;
+        let (a, b) = (colour(&frame.data, w, demo::TEETH), colour(&out, w, demo::TEETH));
+        assert!(spread(b) < spread(a) * 0.5 && b[1] > a[1] + 5.0, "{a:?} -> {b:?}");
+        for patch in [demo::LIP, demo::CHEEK, demo::WALL] {
+            let off = apart(colour(&frame.data, w, patch), colour(&out, w, patch));
+            assert!(off < 1.5, "{patch:?} moved by {off}");
+        }
+    }
+
+    #[test]
+    fn eyes_get_brighter_and_skin_stays() {
+        let (frame, out) = draw(&Look { eyes: 1.0, ..plain() }, Some(demo::sighting()));
+        let w = frame.width;
+        let (a, b) = (colour(&frame.data, w, demo::EYE_WHITE), colour(&out, w, demo::EYE_WHITE));
+        assert!(b[1] > a[1] + 5.0, "{a:?} -> {b:?}");
+        let off = apart(colour(&frame.data, w, demo::CHEEK), colour(&out, w, demo::CHEEK));
+        assert!(off < 1.0, "the cheek moved by {off}");
+    }
+
+    #[test]
+    fn spots_fade_into_the_skin_and_brows_stay() {
+        let (frame, out) = draw(&Look { spots: 1.0, ..plain() }, Some(demo::sighting()));
+        let w = frame.width;
+        let beside = colour(&frame.data, w, [540, 387, 548, 393]);
+        let before = apart(colour(&frame.data, w, demo::SPOT), beside);
+        let after = apart(colour(&out, w, demo::SPOT), beside);
+        assert!(after < before * 0.35, "spot {before} -> {after}");
+        for patch in [[560, 263, 590, 269], demo::EYE, demo::LIP] {
+            let off = apart(colour(&frame.data, w, patch), colour(&out, w, patch));
+            assert!(off < 1.0, "{patch:?} moved by {off}");
+        }
+    }
+
+    #[test]
+    fn face_light_stays_off_the_wall() {
+        let (frame, out) = draw(&Look { light: 1.0, ..plain() }, Some(demo::sighting()));
+        let w = frame.width;
+        let jaw = [480, 540, 540, 560];
+        let off = apart(colour(&frame.data, w, jaw), colour(&out, w, jaw));
+        assert!(off < 1.5, "the wall by the jaw moved by {off}");
+        let (a, b) = (colour(&frame.data, w, demo::CHEEK), colour(&out, w, demo::CHEEK));
+        assert!(b[1] > a[1] + 10.0, "{a:?} -> {b:?}");
+    }
+
+    #[test]
+    fn background_changes_and_the_person_stays() {
+        let w = demo::WIDTH;
+        for back in [Back::Blur, Back::Colour, Back::Picture] {
+            let (frame, out) = draw(&Look { back, back_blur: 1.0, ..plain() }, None);
+            for patch in [demo::CHEEK, demo::SHIRT, demo::EYE] {
+                let off = apart(colour(&frame.data, w, patch), colour(&out, w, patch));
+                assert!(off < 1.5, "{back:?}: {patch:?} moved by {off}");
+            }
+            let wall = colour(&out, w, demo::WALL);
+            match back {
+                Back::Blur => {
+                    let (a, b) = (roughness(&frame.data, w, demo::WALL), roughness(&out, w, demo::WALL));
+                    assert!(b < a * 0.3, "wall {a} -> {b}");
+                    // Right beside the head the wall must keep its own colour: no dark hair halo.
+                    let beside = [425, 300, 435, 340];
+                    let off = apart(colour(&frame.data, w, beside), colour(&out, w, beside));
+                    assert!(off < 12.0, "beside the head moved by {off}");
+                }
+                Back::Colour => assert!(apart(wall, [0.0, 176.0, 64.0]) < 2.0, "{wall:?}"),
+                _ => assert!(wall[0] > 180.0 && wall[2] < 60.0, "{wall:?}"),
+            }
+        }
+    }
+
     #[test]
     fn no_face_means_no_smoothing() {
         let (frame, out) = draw(&only_smoothing(), None);
@@ -419,6 +668,52 @@ mod tests {
         for x in 0..w {
             let (a, b) = (frame.data[row + x * 4 + 1], out[row + (w - 1 - x) * 4 + 1]);
             assert!(a.abs_diff(b) <= 1, "column {x}: {a} vs {b}");
+        }
+    }
+
+    /// `cargo test --release -- --ignored --nocapture`: saves pictures to look at, and times the
+    /// heaviest settings.
+    #[test]
+    #[ignore = "for looking at, not for checking"]
+    fn draw_looks() {
+        let all = Look { spots: 1.0, eyes: 1.0, teeth: 1.0, mirror: false, ..Look::STUDIO };
+        let looks = [
+            ("before", Look { on: false, mirror: false, ..Look::NATURAL }),
+            ("natural", Look { mirror: false, ..Look::NATURAL }),
+            ("strongest", all),
+            ("blur", Look { back: Back::Blur, mirror: false, ..Look::NATURAL }),
+            ("colour", Look { back: Back::Colour, mirror: false, ..Look::NATURAL }),
+        ];
+        std::fs::create_dir_all("target/looks").unwrap();
+        for (name, look) in looks {
+            let (frame, mut out) = draw(&look, Some(demo::sighting()));
+            out.chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
+            image::save_buffer(
+                format!("target/looks/{name}.png"),
+                &out,
+                frame.width,
+                frame.height,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        }
+
+        let (device, queue, gpu) = headless().unwrap();
+        let (frame, face) = (demo::frame(1), Some(demo::sighting()));
+        let mut filter = Filter::new(&device);
+        filter.set_person(&device, &queue, &demo::person());
+        for (name, back) in [("filters", Back::Real), ("filters and blur", Back::Blur)] {
+            let mut times: Vec<f64> = (0..200)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    filter.upload(&device, &queue, &frame);
+                    filter.render(&device, &queue, &Look { back, ..all }, face, 1.0);
+                    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    t.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            println!("{gpu}, {name}: {:.2} ms typical, {:.2} ms slowest 5%", times[100], times[190]);
         }
     }
 }
