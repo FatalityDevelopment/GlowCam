@@ -8,9 +8,9 @@ A webcam studio for Windows: live face filters and camera controls, all on your 
 - Filters on the graphics card: skin smoothing, face light, glow, warmth, contrast
 - Before / after divider, mirror, and a view of what counts as skin
 
-## Known problem
-Skin smoothing and face light need to know where the face is. Windows' built-in face tracker fails
-on some PCs (error 0x80004005), and those two filters stay off there. A face model of our own is next.
+## Face tracking
+Uses [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), a small MIT-licensed
+model built into the app. It runs on the processor on its own thread, so it never holds up the picture.
 
 ## Run
 ```
@@ -21,6 +21,6 @@ cargo test --release
 ```
 
 ## Next
-1. Our own face model, then eyes, teeth and makeup
+1. Eyes, teeth and makeup
 2. Background blur and replacement
 3. A virtual camera, so Zoom and Discord can use the picture

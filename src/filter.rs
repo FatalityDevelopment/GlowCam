@@ -57,9 +57,9 @@ impl Look {
         let k = if self.on { 1.0 } else { 0.0 };
         let flag = |b: bool| if b { 1.0 } else { 0.0 };
         let (f, skin) = face.map_or(([0.5, 0.5, 0.2, 0.3], [0.5, 0.5]), |s| {
-            // Windows' box covers eyebrows to chin; the oval also takes in forehead and jaw.
+            // The box runs from forehead to chin; the oval reaches a little past it.
             let b = s.face;
-            ([b.x + b.w * 0.5, b.y + b.h * 0.45, b.w * 0.68, b.h * 0.82], s.skin)
+            ([b.x + b.w * 0.5, b.y + b.h * 0.48, b.w * 0.62, b.h * 0.64], s.skin)
         });
         let presence = if face.is_some() { presence } else { 0.0 };
         [

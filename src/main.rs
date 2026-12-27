@@ -3,6 +3,7 @@
 mod app;
 mod camera;
 mod demo;
+mod detect;
 mod face;
 mod filter;
 mod selftest;

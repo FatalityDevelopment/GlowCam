@@ -5,7 +5,7 @@ use crate::face::{self, FaceBox, Sighting};
 
 pub const WIDTH: u32 = 1280;
 pub const HEIGHT: u32 = 720;
-const FACE: FaceBox = FaceBox { x: 490.0, y: 200.0, w: 300.0, h: 300.0 };
+const FACE: FaceBox = FaceBox { x: 490.0, y: 205.0, w: 300.0, h: 350.0 };
 
 /// Patches the tests measure: left, top, right, bottom.
 #[cfg(test)]

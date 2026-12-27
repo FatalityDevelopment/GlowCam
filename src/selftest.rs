@@ -60,7 +60,8 @@ fn report() -> String {
             times[times.len() * 95 / 100]
         );
     }
-    let _ = writeln!(out, "face checks   {checks}, face found in {found}");
+    let each = shared.face_micros.load(Ordering::Relaxed) as f64 / 1000.0 / checks.max(1) as f64;
+    let _ = writeln!(out, "face checks   {checks}, face found in {found}, {each:.1} ms each");
     let exposure = |command| {
         let _ = camera.commands.send(command);
         std::thread::sleep(Duration::from_secs(1));

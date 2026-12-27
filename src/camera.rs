@@ -1,14 +1,15 @@
-//! Webcam capture, camera controls and face tracking through Windows' own media APIs.
+//! Webcam capture and camera controls through Windows' own media APIs, plus the face thread.
 //! Nothing here saves or sends a frame.
 
-use crate::face::{self, FaceBox, Sighting};
+use crate::detect::Detector;
+use crate::face::{self, Sighting};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Foundation::TypedEventHandler;
-use windows::Graphics::Imaging::{BitmapBufferAccessMode, BitmapPixelFormat, SoftwareBitmap};
+use windows::Graphics::Imaging::{BitmapBufferAccessMode, SoftwareBitmap};
 use windows::Media::Capture::Frames::{
     MediaFrameReader, MediaFrameReaderAcquisitionMode, MediaFrameReaderStartStatus, MediaFrameSource,
     MediaFrameSourceKind,
@@ -17,8 +18,6 @@ use windows::Media::Capture::{
     MediaCapture, MediaCaptureInitializationSettings, MediaCaptureMemoryPreference, StreamingCaptureMode,
 };
 use windows::Media::Devices::{MediaDeviceControl, VideoDeviceController};
-use windows::Media::FaceAnalysis::FaceTracker;
-use windows::Media::VideoFrame;
 use windows::Win32::System::WinRT::IMemoryBufferByteAccess;
 use windows::core::{HSTRING, Interface, Result};
 
@@ -61,6 +60,7 @@ pub struct Shared {
     pub frames: AtomicU64,
     pub face_checks: AtomicU64,
     pub faces_found: AtomicU64,
+    pub face_micros: AtomicU64,
     /// Facts for the self-test: formats offered, the one chosen, and tracker errors.
     pub notes: Mutex<Vec<String>>,
     pub tracker_broken: AtomicBool,
@@ -250,40 +250,25 @@ fn choose_format(source: &MediaFrameSource, shared: &Shared) -> Result<()> {
 }
 
 fn copy(bitmap: &SoftwareBitmap, seq: u64) -> Result<Frame> {
-    with_pixels(bitmap, BitmapBufferAccessMode::Read, |bytes, start, stride| {
-        let (w, h) = (bitmap.PixelWidth()? as usize, bitmap.PixelHeight()? as usize);
-        let mut data = Vec::with_capacity(w * h * 4);
-        for y in 0..h {
-            data.extend_from_slice(&bytes[start + y * stride..][..w * 4]);
-        }
-        Ok(Frame { width: w as u32, height: h as u32, data, seq })
-    })
-}
-
-/// Lends out the bitmap's memory with the offset of its first row and the length of a row.
-fn with_pixels<T>(
-    bitmap: &SoftwareBitmap,
-    mode: BitmapBufferAccessMode,
-    work: impl FnOnce(&mut [u8], usize, usize) -> Result<T>,
-) -> Result<T> {
-    let buffer = bitmap.LockBuffer(mode)?;
+    let buffer = bitmap.LockBuffer(BitmapBufferAccessMode::Read)?;
     let plane = buffer.GetPlaneDescription(0)?;
     let reference = buffer.CreateReference()?;
-    let result = {
-        let access: IMemoryBufferByteAccess = reference.cast()?;
-        let (mut ptr, mut len) = (std::ptr::null_mut(), 0);
-        unsafe { access.GetBuffer(&mut ptr, &mut len)? };
-        // SAFETY: Windows keeps this memory valid until `reference` is closed, after the last use.
-        let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, len as usize) };
-        work(bytes, plane.StartIndex as usize, plane.Stride as usize)
-    };
-    reference.Close()?;
-    buffer.Close()?;
-    result
+    let access: IMemoryBufferByteAccess = reference.cast()?;
+    let (mut ptr, mut len) = (std::ptr::null_mut(), 0);
+    unsafe { access.GetBuffer(&mut ptr, &mut len)? };
+    // SAFETY: Windows keeps this memory valid until `reference` is dropped, after the last use.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+
+    let (w, h) = (plane.Width as usize, plane.Height as usize);
+    let mut data = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        data.extend_from_slice(&bytes[plane.StartIndex as usize + y * plane.Stride as usize..][..w * 4]);
+    }
+    Ok(Frame { width: w as u32, height: h as u32, data, seq })
 }
 
 fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>) {
-    let tracker = match FaceTracker::CreateAsync().and_then(|t| t.join()) {
+    let tracker = match Detector::new() {
         Ok(tracker) => tracker,
         Err(e) => {
             shared.tracker_broken.store(true, Ordering::Relaxed);
@@ -292,7 +277,8 @@ fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>) {
     };
     let mut failed = false;
     while let Ok(frame) = inbox.recv() {
-        let found = match largest_face(&tracker, &frame) {
+        let began = Instant::now();
+        let found = match tracker.largest(&frame) {
             Ok(found) => found,
             Err(e) => {
                 if !failed {
@@ -305,6 +291,7 @@ fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>) {
         };
         shared.tracker_broken.store(false, Ordering::Relaxed);
         failed = false;
+        shared.face_micros.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         shared.face_checks.fetch_add(1, Ordering::Relaxed);
         if found.is_some() {
             shared.faces_found.fetch_add(1, Ordering::Relaxed);
@@ -314,33 +301,6 @@ fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>) {
             skin: face::skin_tone(&frame.data, frame.width, frame.height, b),
         });
     }
-}
-
-/// The tracker gets its own half-size grey picture: it is quicker, and it crashes on some bitmaps
-/// that come straight from the camera.
-fn largest_face(tracker: &FaceTracker, frame: &Frame) -> Result<Option<FaceBox>> {
-    let (w, h) = (frame.width as usize / 2, frame.height as usize / 2);
-    let grey = SoftwareBitmap::Create(BitmapPixelFormat::Gray8, w as i32, h as i32)?;
-    with_pixels(&grey, BitmapBufferAccessMode::Write, |bytes, start, stride| {
-        for y in 0..h {
-            let row = &frame.data[y * 2 * frame.width as usize * 4..];
-            for (out, px) in bytes[start + y * stride..][..w].iter_mut().zip(row.chunks_exact(8)) {
-                let [b, g, r] = [px[0], px[1], px[2]].map(u32::from);
-                *out = ((b * 29 + g * 150 + r * 77) >> 8) as u8;
-            }
-        }
-        Ok(())
-    })?;
-    let video = VideoFrame::CreateWithSoftwareBitmap(&grey)?;
-    let mut best: Option<FaceBox> = None;
-    for found in tracker.ProcessNextFrameAsync(&video)?.join()? {
-        let b = found.FaceBox()?;
-        let [x, y, w, h] = [b.X, b.Y, b.Width, b.Height].map(|v| v as f32 * 2.0);
-        if best.is_none_or(|old| w * h > old.w * old.h) {
-            best = Some(FaceBox { x, y, w, h });
-        }
-    }
-    Ok(best)
 }
 
 type Getter = fn(&VideoDeviceController) -> Result<MediaDeviceControl>;
