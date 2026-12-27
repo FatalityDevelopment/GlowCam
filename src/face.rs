@@ -1,0 +1,138 @@
+//! Where the face is and what colour its skin is, steadied between frames.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceBox {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl FaceBox {
+    /// Pixels to 0..1 of the picture.
+    pub fn normalised(self, width: u32, height: u32) -> Self {
+        let (w, h) = (width as f32, height as f32);
+        Self { x: self.x / w, y: self.y / h, w: self.w / w, h: self.h / h }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sighting {
+    pub face: FaceBox,
+    /// Cb and Cr, 0..1, with 0.5 as neutral.
+    pub skin: [f32; 2],
+}
+
+/// Middle Cb and Cr of the cheeks and nose. Measuring the person in front of the camera, rather
+/// than using a fixed idea of "skin colour", is what makes this work for every skin tone.
+pub fn skin_tone(bgra: &[u8], width: u32, height: u32, face: FaceBox) -> [f32; 2] {
+    let (mut cb, mut cr) = (Vec::new(), Vec::new());
+    for row in 0..12 {
+        for col in 0..16 {
+            let x = face.x + face.w * (0.25 + 0.5 * col as f32 / 15.0);
+            let y = face.y + face.h * (0.45 + 0.22 * row as f32 / 11.0);
+            if x < 0.0 || y < 0.0 || x >= width as f32 || y >= height as f32 {
+                continue;
+            }
+            let i = (y as usize * width as usize + x as usize) * 4;
+            let [b, g, r] = [bgra[i], bgra[i + 1], bgra[i + 2]].map(|v| f32::from(v) / 255.0);
+            cb.push(0.5 - 0.168_736 * r - 0.331_264 * g + 0.5 * b);
+            cr.push(0.5 + 0.5 * r - 0.418_688 * g - 0.081_312 * b);
+        }
+    }
+    [median(&mut cb), median(&mut cr)]
+}
+
+fn median(values: &mut [f32]) -> f32 {
+    if values.is_empty() {
+        return 0.5;
+    }
+    let mid = values.len() / 2;
+    *values.select_nth_unstable_by(mid, f32::total_cmp).1
+}
+
+/// Eases towards each sighting, and fades the effect instead of snapping it on and off.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Steady {
+    current: Option<Sighting>,
+    pub presence: f32,
+}
+
+impl Steady {
+    pub fn face(&self) -> Option<Sighting> {
+        self.current
+    }
+
+    pub fn update(&mut self, seen: Option<Sighting>, dt: f32) -> Option<Sighting> {
+        let ease = |seconds: f32| 1.0 - (-dt / seconds).exp();
+        let goal = if seen.is_some() { 1.0 } else { 0.0 };
+        self.presence += (goal - self.presence) * ease(0.15);
+        if let Some(new) = seen {
+            self.current = Some(match self.current {
+                Some(old) if self.presence > 0.05 => {
+                    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+                    let (f, s) = (ease(0.07), ease(0.5));
+                    Sighting {
+                        face: FaceBox {
+                            x: mix(old.face.x, new.face.x, f),
+                            y: mix(old.face.y, new.face.y, f),
+                            w: mix(old.face.w, new.face.w, f),
+                            h: mix(old.face.h, new.face.h, f),
+                        },
+                        skin: [mix(old.skin[0], new.skin[0], s), mix(old.skin[1], new.skin[1], s)],
+                    }
+                }
+                _ => new,
+            });
+        }
+        self.current
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(x: f32) -> Sighting {
+        Sighting { face: FaceBox { x, y: 0.2, w: 0.3, h: 0.4 }, skin: [0.45, 0.6] }
+    }
+
+    #[test]
+    fn follows_without_jumping() {
+        let mut s = Steady::default();
+        for _ in 0..60 {
+            s.update(Some(at(0.2)), 1.0 / 30.0);
+        }
+        let step = s.update(Some(at(0.3)), 1.0 / 30.0).unwrap().face.x;
+        assert!(step > 0.2 && step < 0.3, "moved to {step}");
+        for _ in 0..60 {
+            s.update(Some(at(0.3)), 1.0 / 30.0);
+        }
+        assert!((s.update(Some(at(0.3)), 0.03).unwrap().face.x - 0.3).abs() < 0.001);
+    }
+
+    #[test]
+    fn fades_out_when_the_face_leaves() {
+        let mut s = Steady::default();
+        for _ in 0..60 {
+            s.update(Some(at(0.2)), 1.0 / 30.0);
+        }
+        assert!(s.presence > 0.95);
+        s.update(None, 1.0 / 30.0);
+        assert!(s.presence > 0.5, "should fade, not vanish");
+        for _ in 0..60 {
+            s.update(None, 1.0 / 30.0);
+        }
+        assert!(s.presence < 0.05);
+    }
+
+    #[test]
+    fn measures_skin_and_ignores_a_face_off_the_edge() {
+        let bgra: Vec<u8> = [60, 90, 140, 255].repeat(100 * 100);
+        let face = FaceBox { x: 20.0, y: 20.0, w: 50.0, h: 50.0 };
+        let [cb, cr] = skin_tone(&bgra, 100, 100, face);
+        assert!(cb < 0.5 && cr > 0.5, "{cb} {cr}");
+        let outside = FaceBox { x: -500.0, y: -500.0, w: 50.0, h: 50.0 };
+        assert_eq!(skin_tone(&bgra, 100, 100, outside), [0.5, 0.5]);
+    }
+}

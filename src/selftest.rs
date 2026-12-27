@@ -1,0 +1,90 @@
+//! `glowcam --selftest`: runs the real camera for a few seconds and writes numbers only, no
+//! pictures, to glowcam-selftest.txt.
+
+use crate::camera::{Camera, Command, SMOOTH_EXPOSURE};
+use crate::filter::{Filter, Look, headless};
+use eframe::wgpu;
+use std::fmt::Write;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+pub fn run() {
+    let report = report();
+    println!("{report}");
+    let _ = std::fs::write("glowcam-selftest.txt", report);
+}
+
+fn report() -> String {
+    let mut out = String::new();
+    let Some((device, queue, gpu)) = headless() else {
+        return "No graphics device was found.".into();
+    };
+    let camera = Camera::open(|| {});
+    let shared = &camera.shared;
+    let began = Instant::now();
+    while shared.frames.load(Ordering::Relaxed) == 0 && began.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = writeln!(out, "graphics      {gpu}");
+    let _ = writeln!(out, "first frame   {} ms", began.elapsed().as_millis());
+
+    let mut filter = Filter::new(&device);
+    let (mut last, mut times) = (0, Vec::new());
+    let (start, first) = (Instant::now(), shared.frames.load(Ordering::Relaxed));
+    let mut size = (0, 0);
+    while start.elapsed() < Duration::from_secs(8) {
+        let frame = shared.frame.lock().unwrap().clone();
+        if let Some(frame) = frame.filter(|f| f.seq != last) {
+            last = frame.seq;
+            size = (frame.width, frame.height);
+            let face = *shared.sighting.lock().unwrap();
+            let t = Instant::now();
+            filter.upload(&device, &queue, &frame);
+            filter.render(&device, &queue, &Look::NATURAL, face, 1.0);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let seconds = start.elapsed().as_secs_f64();
+    let frames = shared.frames.load(Ordering::Relaxed) - first;
+    let checks = shared.face_checks.load(Ordering::Relaxed);
+    let found = shared.faces_found.load(Ordering::Relaxed);
+    let _ = writeln!(out, "picture       {}x{} at {:.1} fps", size.0, size.1, frames as f64 / seconds);
+    if !times.is_empty() {
+        times.sort_by(f64::total_cmp);
+        let _ = writeln!(
+            out,
+            "filter        {:.2} ms typical, {:.2} ms slowest 5%",
+            times[times.len() / 2],
+            times[times.len() * 95 / 100]
+        );
+    }
+    let _ = writeln!(out, "face checks   {checks}, face found in {found}");
+    let exposure = |command| {
+        let _ = camera.commands.send(command);
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    let had = shared.controls.lock().unwrap().iter().find(|c| c.name == "Exposure").cloned();
+    if let Some(had) = had {
+        exposure(Command::Value("Exposure", SMOOTH_EXPOSURE));
+        let (before, t) = (shared.frames.load(Ordering::Relaxed), Instant::now());
+        std::thread::sleep(Duration::from_secs(3));
+        let frames = shared.frames.load(Ordering::Relaxed) - before;
+        let _ = writeln!(out, "smooth motion {:.1} fps", frames as f64 / t.elapsed().as_secs_f64());
+        exposure(Command::Value("Exposure", had.value));
+        exposure(Command::Auto("Exposure", had.auto.unwrap_or(false)));
+    }
+    for c in shared.controls.lock().unwrap().iter() {
+        let auto = if c.auto.is_some() { ", has auto" } else { "" };
+        let _ = writeln!(out, "control       {} {}..{}{auto}", c.name, c.min, c.max);
+    }
+    for note in shared.notes.lock().unwrap().iter() {
+        let _ = writeln!(out, "note          {note}");
+    }
+    let status = shared.status.lock().unwrap();
+    if !status.is_empty() {
+        let _ = writeln!(out, "status        {status}");
+    }
+    out
+}
