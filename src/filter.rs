@@ -28,6 +28,7 @@ pub struct Look {
     pub glow: f32,
     pub warmth: f32,
     pub contrast: f32,
+    pub tan: f32,
     pub mirror: bool,
     pub split: bool,
     pub split_at: f32,
@@ -86,6 +87,7 @@ impl Look {
         glow: 0.1,
         warmth: 0.1,
         contrast: 0.1,
+        tan: 0.0,
         mirror: true,
         split: false,
         split_at: 0.5,
@@ -149,6 +151,11 @@ impl Look {
         self.on && [self.lips, self.blush, self.iris, self.big_eyes, self.slim].iter().any(|v| *v > 0.0)
     }
 
+    /// Whether the outline of the person is needed: for a background, or to keep a tan off the room.
+    pub fn needs_person(&self) -> bool {
+        self.back != Back::Real || (self.on && self.tan > 0.0)
+    }
+
     /// Another preset's look, keeping how the picture is shown and the background.
     pub fn restyled(self, preset: Self) -> Self {
         Self {
@@ -209,7 +216,7 @@ impl Look {
             1.0 / w as f32, 1.0 / h as f32, 0.0, 0.0,
             p[0][0], p[0][1], p[1][0], p[1][1],
             p[3][0], p[3][1], p[4][0], p[4][1],
-            self.eyes * k, self.teeth * k, self.spots * k, 0.0,
+            self.eyes * k, self.teeth * k, self.spots * k, self.tan * k,
             p[2][0], p[2][1], skin[2], 0.0,
             // Not tied to `on`: switching the filters off must not show the room.
             self.back as u8 as f32, self.back_blur, 0.0, 0.0,
@@ -989,6 +996,28 @@ mod tests {
     }
 
     #[test]
+    fn a_tan_covers_all_skin_and_nothing_else() {
+        let w = demo::WIDTH;
+        let neck = [600, 575, 680, 600];
+        for face in [demo::sighting(), demo::mapped()] {
+            let (frame, out) = draw(&Look { tan: 1.0, ..plain() }, Some(face));
+            let of = |patch| (colour(&frame.data, w, patch), colour(&out, w, patch));
+            for patch in [demo::CHEEK, neck] {
+                let (a, b) = of(patch);
+                assert!(b[0] < a[0] - 5.0 && b[2] / a[2] < b[0] / a[0] - 0.05, "{patch:?}: {a:?} -> {b:?}");
+            }
+            for patch in [demo::WALL, demo::SHIRT, demo::EYE_WHITE, demo::TEETH, [630, 130, 650, 180]] {
+                let (a, b) = of(patch);
+                assert!(apart(a, b) < 2.0, "{patch:?}: {a:?} -> {b:?}");
+            }
+        }
+        // Skin coloured things outside the person are left alone.
+        let nobody = (1, 1, vec![0]);
+        let (frame, out) = draw_on(demo::frame(1), &nobody, &Look { tan: 1.0, ..plain() }, Some(demo::sighting()));
+        assert!(apart(colour(&frame.data, w, demo::CHEEK), colour(&out, w, demo::CHEEK)) < 1.0);
+    }
+
+    #[test]
     fn eyes_get_brighter_and_skin_stays() {
         let (frame, out) = draw(&Look { eyes: 1.0, ..plain() }, Some(demo::sighting()));
         let w = frame.width;
@@ -1123,6 +1152,8 @@ mod tests {
             ("strongest", all),
             ("blur", Look { back: Back::Blur, mirror: false, ..Look::NATURAL }),
             ("colour", Look { back: Back::Colour, mirror: false, ..Look::NATURAL }),
+            ("tan-half", Look { tan: 0.5, mirror: false, ..Look::NATURAL }),
+            ("tan-full", Look { tan: 1.0, mirror: false, ..Look::NATURAL }),
             ("shape", Look { big_eyes: 1.0, slim: 1.0, mirror: false, ..Look::NATURAL }),
         ];
         std::fs::create_dir_all("target/looks").unwrap();
@@ -1206,6 +1237,8 @@ mod tests {
             ("studio", Look { mirror: false, ..Look::STUDIO }),
             ("skin", Look { show_mask: true, ..base }),
             ("glam", Look { mirror: false, ..Look::GLAM }),
+            ("tan-half", Look { tan: 0.5, ..base }),
+            ("tan-full", Look { tan: 1.0, ..base }),
             ("makeup", Look { lips: 1.0, blush: 1.0, iris: 1.0, ..base }),
             ("blur", Look { back: Back::Blur, back_blur: 1.0, ..base }),
             ("colour", Look { back: Back::Colour, ..base }),

@@ -8,6 +8,7 @@ A webcam studio for Windows: live face filters and camera controls, all on your 
 - Runs beside the clock if you like, with the webcam off until an app uses it, and can start with Windows
 - Hotkeys in every app: Ctrl+Alt+1 to 9 for looks, Ctrl+Alt+F for filters, Ctrl+Alt+B for blur
 - Makeup that follows your face: lipstick, blush and eye colour. Also bigger eyes and a slimmer face, off to begin with
+- A tan for your face, neck, ears and arms that leaves hair, eyes, teeth and the room alone
 - Auto light evens out a dark or yellow room, Less grain cleans up a dim picture, and Auto framing follows you
 - Smooth motion: keeps 30 fps in a dim room, and comes on by itself when the webcam slows down
 - Background: blur it, make it one colour, or put your own JPG or PNG behind you

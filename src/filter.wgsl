@@ -6,7 +6,7 @@ struct Settings {
     texel: vec4f,   // 1/width, 1/height
     eyes: vec4f,    // left eye, right eye
     mouth: vec4f,   // left corner, right corner
-    fix: vec4f,     // eyes, teeth, spots
+    fix: vec4f,     // eyes, teeth, spots, tan
     nose: vec4f,    // tip x, tip y, brightness of the skin
     back: vec4f,    // 0 as it is, 1 blurred, 2 colour, 3 picture; then blur strength
     back_colour: vec4f,
@@ -147,6 +147,18 @@ fn eye_area(uv: vec2f, radii: vec2f, up: f32) -> f32 {
 fn mouth_area(uv: vec2f, radii: vec2f) -> f32 {
     let d = oval(uv, (s.mouth.xy + s.mouth.zw) * 0.5, s.mouth.xy, s.mouth.zw, radii);
     return (1.0 - smoothstep(0.75, 1.1, d)) * s.skin.z;
+}
+
+// A tan deepens the shadows and midtones most, and blue more than red. Highlights stay bright, so
+// the skin keeps its shine. Neck, ears and hands count too, or the face would look like a mask.
+fn tanned(c: vec3f, uv: vec2f, original: vec3f, usual: vec3f, features: f32) -> vec3f {
+    // The soft picture keeps grain out of this, and the sharp one keeps a pale line off the edges.
+    let away = min(length((chroma(usual) - s.skin.xy) * vec2f(1.0, 1.2)),
+        length((chroma(original) - s.skin.xy) * vec2f(1.0, 1.2)));
+    let bare = (1.0 - smoothstep(0.045, 0.095, away)) * not_hair(usual) * (1.0 - features) * s.skin.z
+        * smoothstep(0.15, 0.6, textureSampleLevel(person, samp, uv, 0.0).r);
+    let deep = pow(clamp(c, vec3f(0.0), vec3f(1.0)), vec3f(1.4, 1.46, 1.5));
+    return mix(c, deep, bare * s.fix.w);
 }
 
 // Skin colour averaged over a patch bigger than a spot. Only skin counts, so hair and eyes do not
@@ -390,6 +402,12 @@ fn finish(in: Out) -> @location(0) vec4f {
     let lit = max((1.0 - smoothstep(0.05, 0.11, away)) * not_hair(base), max(eye, mouth));
     let lift = s.look.y * 0.45 * face_area(uv) * lit;
     c += c * (1.0 - c) * lift;
+    // Before the makeup, so lipstick keeps the colour that was picked.
+    if s.fix.w > 0.0 {
+        // Lips deepen along with the skin. Teeth, which are less red, do not.
+        let teeth = mix(mouth * smoothstep(0.015, 0.045, s.skin.y - chroma(original).y), shapes.b, mapped);
+        c = tanned(c, uv, original, base, max(open_eye, teeth));
+    }
     if mapped > 0.0 { c = made_up(c, uv, shapes, face_area(uv) * lit * (1.0 - eye) * (1.0 - mouth)); }
 
     var here = 1.0;

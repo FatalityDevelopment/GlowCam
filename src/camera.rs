@@ -130,7 +130,7 @@ pub struct Shared {
     /// Facts for the self-test: formats offered, the one chosen, and tracker errors.
     pub notes: Mutex<Vec<String>>,
     pub tracker_broken: AtomicBool,
-    /// Outlines are only worked out while a background is chosen.
+    /// Outlines are only worked out while a background or a tan is chosen.
     pub want_cutout: AtomicBool,
     pub cutout: Mutex<Option<Cutout>>,
     pub cutouts: AtomicU64,

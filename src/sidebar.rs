@@ -28,6 +28,7 @@ impl App {
             amount(ui, "Smoothing", &mut look.smoothing, 0.0);
             amount(ui, "Keep texture", &mut look.texture, 0.0);
             amount(ui, "Remove spots", &mut look.spots, 0.0);
+            amount(ui, "Tan", &mut look.tan, 0.0);
             section(ui, "Eyes and teeth");
             amount(ui, "Brighten eyes", &mut look.eyes, 0.0);
             amount(ui, "Whiten teeth", &mut look.teeth, 0.0);

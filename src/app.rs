@@ -192,7 +192,7 @@ impl App {
         }
         if let Some(camera) = &self.camera {
             let mut frame = camera.shared.frame.lock().unwrap().clone();
-            let wanted = self.look.back != Back::Real;
+            let wanted = self.look.needs_person();
             camera.shared.want_cutout.store(wanted, Ordering::Relaxed);
             let cutout = if wanted { camera.shared.cutout.lock().unwrap().clone() } else { None };
             if let Some(cutout) = cutout {
@@ -416,6 +416,10 @@ impl eframe::App for App {
                 && self.camera.as_ref().is_some_and(|c| c.shared.cutout_broken.load(Ordering::Relaxed))
             {
                 format!("{:.0} fps, the background filter is not working, so everything is blurred or covered", self.fps)
+            } else if self.look.needs_person()
+                && self.camera.as_ref().is_some_and(|c| c.shared.cutout_broken.load(Ordering::Relaxed))
+            {
+                format!("{:.0} fps, finding your outline is not working, so the tan is off", self.fps)
             } else if self.steady.presence > 0.5 {
                 format!("{:.0} fps, face found", self.fps)
             } else {
