@@ -10,6 +10,16 @@ struct Settings {
     nose: vec4f,    // tip x, tip y, brightness of the skin
     back: vec4f,    // 0 as it is, 1 blurred, 2 colour, 3 picture; then blur strength
     back_colour: vec4f,
+    view: vec4f,        // the part that is shown: left, top, size; then how much grain to remove
+    light: vec4f,       // red, green and blue times this, then to this power
+    makeup: vec4f,      // is there an earlier picture, is there a face map, lipstick, blush
+    lip_colour: vec4f,  // then how much to enlarge the eyes
+    blush_colour: vec4f, // then how much to slim the face
+    iris_colour: vec4f, // then how strong
+    cheeks: vec4f,      // left, right
+    irises: vec4f,      // left, right
+    shape: vec4f,       // middle between the ears; half the face's width and its height, in pixels
+    sizes: vec4f,       // radius of an iris in pixels
 }
 
 @group(0) @binding(0) var<uniform> s: Settings;
@@ -20,6 +30,8 @@ struct Settings {
 @group(0) @binding(5) var person: texture_2d<f32>;
 @group(0) @binding(6) var blurred: texture_2d<f32>;
 @group(0) @binding(7) var backdrop: texture_2d<f32>;
+@group(0) @binding(8) var before: texture_2d<f32>;
+@group(0) @binding(9) var paint: texture_2d<f32>;
 
 struct Out {
     @builtin(position) pos: vec4f,
@@ -41,6 +53,31 @@ fn chroma(c: vec3f) -> vec2f {
         0.5 + dot(c, vec3f(-0.168736, -0.331264, 0.5)),
         0.5 + dot(c, vec3f(0.5, -0.418688, -0.081312)),
     );
+}
+
+// Grain changes from picture to picture and the room does not. Where nothing has moved, each picture
+// is mixed with the ones before it. Movement is judged on a small patch, so grain is not taken for it.
+@fragment
+fn calm(in: Out) -> @location(0) vec4f {
+    let now = textureSampleLevel(src, samp, in.uv, 0.0).rgb;
+    if s.makeup.x < 0.5 || s.view.w <= 0.0 { return vec4f(now, 1.0); }
+    var moved = vec3f(0.0);
+    for (var y = -1.0; y <= 1.0; y += 1.0) {
+        for (var x = -1.0; x <= 1.0; x += 1.0) {
+            let at = in.uv + vec2f(x, y) * s.texel.xy * 1.5;
+            moved += textureSampleLevel(src, samp, at, 0.0).rgb - textureSampleLevel(before, samp, at, 0.0).rgb;
+        }
+    }
+    let d = abs(moved) / 9.0;
+    let still = 1.0 - smoothstep(0.016, 0.05, max(d.r, max(d.g, d.b)));
+    let was = textureSampleLevel(before, samp, in.uv, 0.0).rgb;
+    return vec4f(mix(now, was, still * s.view.w * 0.85), 1.0);
+}
+
+@fragment
+fn relight(in: Out) -> @location(0) vec4f {
+    let c = clamp(textureSampleLevel(src, samp, in.uv, 0.0).rgb * s.light.rgb, vec3f(0.0), vec3f(1.0));
+    return vec4f(select(pow(c, vec3f(s.light.a)), c, s.light.a == 1.0), 1.0);
 }
 
 // Blur that stops at edges: pixels that differ a lot from the centre barely count.
@@ -210,10 +247,85 @@ fn cut(uv: vec2f, colour: vec3f) -> vec4f {
     return vec4f(tint, here);
 }
 
+// The filled shapes, with their edges softened.
+fn painted(uv: vec2f) -> vec3f {
+    var sum = vec3f(0.0);
+    for (var y = -1.0; y <= 1.0; y += 1.0) {
+        for (var x = -1.0; x <= 1.0; x += 1.0) {
+            let near = (2.0 - abs(x)) * (2.0 - abs(y));
+            sum += textureSampleLevel(paint, samp, uv + vec2f(x, y) * s.texel.xy * 1.5, 0.0).rgb * near;
+        }
+    }
+    return sum / 16.0 * s.makeup.y;
+}
+
+// Where to look in the picture so that eyes come out larger and the jaw narrower.
+fn reshape(uv: vec2f) -> vec2f {
+    let bigger = s.lip_colour.a * s.makeup.y;
+    let slimmer = s.blush_colour.a * s.makeup.y;
+    var p = uv / s.texel.xy;
+    let left = s.eyes.xy / s.texel.xy;
+    let right = s.eyes.zw / s.texel.xy;
+    let across = right - left;
+    if bigger > 0.0 {
+        for (var i = 0; i < 2; i++) {
+            let eye = select(right, left, i == 0);
+            let d = length(p - eye) / (length(across) * 0.42);
+            if d < 1.0 { p = eye + (p - eye) * (1.0 - bigger * 0.2 * (1.0 - d * d) * (1.0 - d * d)); }
+        }
+    }
+    if slimmer > 0.0 {
+        let x = across / max(length(across), 1.0);
+        let q = p - s.shape.xy / s.texel.xy;
+        let a = dot(q, x) / s.shape.z;
+        let b = dot(q, vec2f(-x.y, x.x)) / s.shape.w;
+        let height = smoothstep(-0.15, 0.25, b) * (1.0 - smoothstep(0.6, 1.0, b));
+        p += x * s.shape.z * a * (1.0 - smoothstep(0.9, 1.9, abs(a))) * height * slimmer * 0.12;
+    }
+    return p * s.texel.xy;
+}
+
+// A colour laid over skin or lips, keeping their light and shade.
+fn tinted(c: vec3f, colour: vec3f, usual: f32) -> vec3f {
+    return clamp(colour * clamp(luma(c) / max(usual, 0.05), 0.3, 1.7), vec3f(0.0), vec3f(1.0));
+}
+
+fn made_up(c_in: vec3f, uv: vec2f, shapes: vec3f, cheek: f32) -> vec3f {
+    var c = c_in;
+    if s.makeup.w > 0.0 {
+        let x = normalize((s.eyes.zw - s.eyes.xy) / s.texel.xy + vec2f(0.001, 0.0));
+        var blush = 0.0;
+        for (var i = 0; i < 2; i++) {
+            let q = (uv - select(s.cheeks.zw, s.cheeks.xy, i == 0)) / s.texel.xy / s.shape.z;
+            let e = vec2f(dot(q, x) / 0.34, dot(q, vec2f(-x.y, x.x)) / 0.26);
+            blush = max(blush, exp(-dot(e, e)));
+        }
+        c = mix(c, tinted(c, s.blush_colour.rgb, luma(s.blush_colour.rgb)),
+            blush * cheek * s.makeup.w * 0.38 * s.makeup.y);
+    }
+    if s.makeup.z > 0.0 {
+        // Lips are a little darker than the skin around them, and their shine stays.
+        let shine = smoothstep(1.0, 1.5, luma(c) / max(s.nose.z, 0.05)) * 0.5;
+        c = mix(c, tinted(c, s.lip_colour.rgb, s.nose.z * 0.95), shapes.r * s.makeup.z * 0.8 * (1.0 - shine));
+    }
+    if s.iris_colour.a > 0.0 {
+        let r = min(length((uv - s.irises.xy) / s.texel.xy), length((uv - s.irises.zw) / s.texel.xy)) / s.sizes.x;
+        let ring = (1.0 - smoothstep(0.85, 1.08, r)) * smoothstep(0.14, 0.3, r) * shapes.g;
+        let glint = smoothstep(0.6, 0.8, luma(c));
+        let shade = (0.14 + luma(c) * 1.9) * (1.0 - 0.35 * smoothstep(0.6, 1.0, r));
+        c = mix(c, clamp(s.iris_colour.rgb * shade, vec3f(0.0), vec3f(1.0)),
+            ring * (1.0 - glint) * s.iris_colour.a * 0.75);
+    }
+    return c;
+}
+
 @fragment
 fn finish(in: Out) -> @location(0) vec4f {
     var uv = in.uv;
     if s.extra.z > 0.5 { uv.x = 1.0 - uv.x; }
+    uv = s.view.xy + uv * s.view.z;
+    let plain = uv;
+    uv = reshape(uv);
     let original = textureSampleLevel(src, samp, uv, 0.0).rgb;
     let base = textureSampleLevel(soft, samp, uv, 0.0).rgb;
 
@@ -226,7 +338,11 @@ fn finish(in: Out) -> @location(0) vec4f {
     let detail = original - near;
 
     let eye = eye_area(uv, vec2f(0.29, 0.18), 0.0);
-    let mouth = mouth_area(uv, vec2f(0.62, 0.34));
+    // With a face map the shapes are exact. The ovals still keep lashes from being smoothed away.
+    let shapes = painted(uv);
+    let mapped = s.makeup.y;
+    let open_eye = mix(eye, shapes.g, mapped);
+    let mouth = mix(mouth_area(uv, vec2f(0.62, 0.34)), max(shapes.r, shapes.b), mapped);
     let skin = skin_area(uv, base) * (1.0 - eye) * (1.0 - mouth * 0.8);
     var c = mix(original, base + detail * s.skin.w, skin * s.look.x);
 
@@ -254,7 +370,7 @@ fn finish(in: Out) -> @location(0) vec4f {
     let tone = s.skin.xy - 0.5;
     let skinness = dot(chroma(original) - 0.5, tone) / max(dot(tone, tone), 0.0005);
     if s.fix.x > 0.0 {
-        let k = eye * s.fix.x;
+        let k = open_eye * s.fix.x;
         let white = (1.0 - smoothstep(0.35, 0.8, skinness)) * smoothstep(0.2, 0.45, luma(base));
         c = mix(c, vec3f(luma(c)), k * white * 0.45);
         c += c * (1.0 - c) * k * white * 0.7 + detail * k;
@@ -262,7 +378,7 @@ fn finish(in: Out) -> @location(0) vec4f {
     if s.fix.y > 0.0 {
         // Teeth are less red than skin, unlike lips, and not dark, unlike the inside of the mouth.
         let paler = s.skin.y - chroma(original).y;
-        let tooth = mouth_area(uv, vec2f(0.56, 0.28)) * smoothstep(0.015, 0.045, paler)
+        let tooth = mix(mouth_area(uv, vec2f(0.56, 0.28)), shapes.b, mapped) * smoothstep(0.015, 0.045, paler)
             * smoothstep(0.2, 0.4, luma(original)) * s.fix.y;
         c = mix(c, vec3f(luma(c)), tooth * 0.7);
         c += c * (1.0 - c) * tooth * 0.4;
@@ -274,6 +390,7 @@ fn finish(in: Out) -> @location(0) vec4f {
     let lit = max((1.0 - smoothstep(0.05, 0.11, away)) * not_hair(base), max(eye, mouth));
     let lift = s.look.y * 0.45 * face_area(uv) * lit;
     c += c * (1.0 - c) * lift;
+    if mapped > 0.0 { c = made_up(c, uv, shapes, face_area(uv) * lit * (1.0 - eye) * (1.0 - mouth)); }
 
     var here = 1.0;
     if s.back.x > 0.5 {
@@ -300,7 +417,7 @@ fn finish(in: Out) -> @location(0) vec4f {
 
     if s.extra.w > 0.5 { c = mix(vec3f(luma(original)) * 0.4, vec3f(1.0, 0.35, 0.6), skin); }
     if s.extra.y > 0.0 {
-        if in.uv.x < s.extra.y { c = original; }
+        if in.uv.x < s.extra.y { c = textureSampleLevel(before, samp, plain, 0.0).rgb; }
         if abs(in.uv.x - s.extra.y) < t.x * 1.5 { c = vec3f(1.0); }
     }
     return vec4f(clamp(c, vec3f(0.0), vec3f(1.0)), 1.0);

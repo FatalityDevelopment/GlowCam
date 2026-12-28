@@ -1,6 +1,7 @@
 //! Where the face is and what colour its skin is, steadied between frames.
 
 use crate::camera::Frame;
+use crate::mesh::{self, Map};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FaceBox {
@@ -20,6 +21,19 @@ pub struct Found {
 }
 
 impl Found {
+    /// The face map knows all of this more exactly than the detector.
+    pub fn from_map(map: &Map) -> Self {
+        let middle = |of: &[usize]| {
+            [0, 1].map(|k| of.iter().map(|i| map[*i][k]).sum::<f32>() / of.len() as f32)
+        };
+        let edge = |k: usize, pick: fn(f32, f32) -> f32| map[..468].iter().map(|p| p[k]).reduce(pick).unwrap();
+        let (x, y) = (edge(0, f32::min), edge(1, f32::min));
+        Self {
+            face: FaceBox { x, y, w: edge(0, f32::max) - x, h: edge(1, f32::max) - y },
+            points: [middle(&mesh::EYES[0]), middle(&mesh::EYES[1]), map[4], map[61], map[291]],
+        }
+    }
+
     pub fn scaled(self, x: f32, y: f32) -> Self {
         let f = self.face;
         Self {
@@ -44,14 +58,17 @@ pub struct Sighting {
     pub points: Points,
     /// Cb and Cr, 0..1 with 0.5 as neutral, then brightness.
     pub skin: [f32; 3],
+    /// Every point of the face map, if it could be made.
+    pub map: Option<Map>,
 }
 
 impl Sighting {
     /// From a face found in pixels of this frame.
-    pub fn new(frame: &Frame, found: Found) -> Self {
+    pub fn new(frame: &Frame, found: Found, map: Option<Map>) -> Self {
         let (w, h) = (frame.width, frame.height);
         let Found { face, points } = found.scaled(1.0 / w as f32, 1.0 / h as f32);
-        Self { face, points, skin: skin_tone(&frame.data, w, h, found.face) }
+        let map = map.map(|m| m.map(|[x, y]| [x / w as f32, y / h as f32]));
+        Self { face, points, skin: skin_tone(&frame.data, w, h, found.face), map }
     }
 }
 
@@ -119,6 +136,16 @@ impl Steady {
                             std::array::from_fn(|k| mix(old.points[i][k], new.points[i][k], f))
                         }),
                         skin: std::array::from_fn(|i| mix(old.skin[i], new.skin[i], s)),
+                        // Lips and lids move on their own, so each point is judged by itself.
+                        map: match (old.map, new.map) {
+                            (Some(was), Some(is)) => Some(std::array::from_fn(|i| {
+                                let ([ax, ay], [bx, by]) = (was[i], is[i]);
+                                let far = (bx - ax).hypot(by - ay) / new.face.w.max(0.01);
+                                let t = ease(0.05 / (1.0 + 120.0 * far));
+                                [mix(ax, bx, t), mix(ay, by, t)]
+                            })),
+                            (_, new) => new,
+                        },
                     }
                 }
                 _ => new,
@@ -133,7 +160,7 @@ mod tests {
     use super::*;
 
     fn at(x: f32) -> Sighting {
-        Sighting { face: FaceBox { x, y: 0.2, w: 0.3, h: 0.4 }, points: [[x; 2]; 5], skin: [0.45, 0.6, 0.5] }
+        Sighting { face: FaceBox { x, y: 0.2, w: 0.3, h: 0.4 }, points: [[x; 2]; 5], skin: [0.45, 0.6, 0.5], map: None }
     }
 
     #[test]

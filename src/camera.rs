@@ -2,7 +2,8 @@
 //! Nothing here saves or sends a frame.
 
 use crate::detect::Detector;
-use crate::face::Sighting;
+use crate::face::{Found, Sighting};
+use crate::mesh::Mapper;
 use crate::segment::{self, Segmenter};
 use crate::settings::{Controls, Kept};
 use std::collections::BTreeMap;
@@ -116,6 +117,10 @@ impl Command {
 pub struct Shared {
     pub frame: Mutex<Option<Arc<Frame>>>,
     pub sighting: Mutex<Option<Sighting>>,
+    /// Makeup has to sit exactly on the face, so while there is any, pictures wait for their own
+    /// sighting. This is the newest that has one.
+    pub want_exact: AtomicBool,
+    pub checked: Mutex<Option<Arc<Frame>>>,
     pub controls: Mutex<Vec<Control>>,
     pub status: Mutex<String>,
     pub frames: AtomicU64,
@@ -240,10 +245,10 @@ fn run(
     }
 
     let (face_tx, face_rx) = sync_channel(1);
-    let face_state = shared.clone();
+    let (face_state, face_done) = (shared.clone(), on_frame.clone());
     let faces = std::thread::Builder::new()
         .name("faces".into())
-        .spawn(move || track_faces(&face_state, &face_rx))
+        .spawn(move || track_faces(&face_state, &face_rx, &*face_done))
         .expect("a thread");
 
     let (cut_tx, cut_rx) = sync_channel(1);
@@ -358,6 +363,9 @@ fn pump(
             }
         } else {
             shared.cutout.lock().unwrap().take();
+            if shared.want_exact.load(Ordering::Relaxed) && shared.checked.lock().unwrap().is_some() {
+                continue;
+            }
         }
         on_frame();
     }
@@ -429,7 +437,7 @@ fn copy(bitmap: &SoftwareBitmap, seq: u64) -> Result<Frame> {
     Ok(Frame { width: w as u32, height: h as u32, data, seq })
 }
 
-fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>) {
+fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>, on_checked: &dyn Fn()) {
     let mut tracker = match Detector::new() {
         Ok(tracker) => tracker,
         Err(e) => {
@@ -437,15 +445,31 @@ fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>) {
             return shared.note(format!("face tracker would not start: {e}"));
         }
     };
+    // Without the face map there is no makeup, but everything else still works.
+    let mut mapper = Mapper::new().map_err(|e| shared.note(format!("face map would not start: {e}"))).ok();
+    let done = |frame: Arc<Frame>| {
+        let exact = shared.want_exact.load(Ordering::Relaxed);
+        *shared.checked.lock().unwrap() = Some(frame).filter(|_| exact);
+        if exact && !shared.want_cutout.load(Ordering::Relaxed) {
+            on_checked();
+        }
+    };
     let mut failed = false;
-    let (mut still, mut before) = (false, None::<Sighting>);
+    let (mut skip, mut before, mut checks) = (0, None::<Sighting>, 0_u32);
     while let Ok(frame) = inbox.recv() {
-        // While the head is still, every other picture is enough.
-        if std::mem::take(&mut still) {
+        if skip > 0 {
+            skip -= 1;
+            done(frame);
             continue;
         }
         let began = Instant::now();
-        let found = match tracker.track(&frame) {
+        checks += 1;
+        // The map keeps hold of the face by itself. Now and then the whole picture is searched
+        // again, in case someone nearer has arrived.
+        if checks.is_multiple_of(90) {
+            mapper.iter_mut().for_each(Mapper::forget);
+        }
+        let found = match look_for(&mut tracker, mapper.as_mut(), &frame) {
             Ok(found) => found,
             Err(e) => {
                 if !failed {
@@ -453,6 +477,8 @@ fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>) {
                 }
                 failed = true;
                 shared.tracker_broken.store(true, Ordering::Relaxed);
+                shared.checked.lock().unwrap().take();
+                on_checked();
                 continue;
             }
         };
@@ -463,14 +489,41 @@ fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>) {
         if found.is_some() {
             shared.faces_found.fetch_add(1, Ordering::Relaxed);
         }
-        let now = found.map(|f| Sighting::new(&frame, f));
-        still = match (before, now) {
-            (Some(a), Some(b)) => (a.face.x - b.face.x).hypot(a.face.y - b.face.y) < b.face.w * 0.03,
+        let now = found.map(|(found, map)| Sighting::new(&frame, found, map));
+        let still = match (before, now) {
+            (Some(a), Some(b)) => furthest(&a, &b) < 0.012 * b.face.w,
             (None, None) => true,
             _ => false,
         };
+        // The map takes a while, so it is only made for every picture while makeup has to follow.
+        skip = u32::from(still) + u32::from(!shared.want_exact.load(Ordering::Relaxed));
         before = now;
         *shared.sighting.lock().unwrap() = now;
+        done(frame);
+    }
+}
+
+type Seen = Option<(Found, Option<crate::mesh::Map>)>;
+
+fn look_for(tracker: &mut Detector, mapper: Option<&mut Mapper>, frame: &Frame) -> Result<Seen> {
+    let Some(mapper) = mapper else { return Ok(tracker.track(frame)?.map(|found| (found, None))) };
+    let mut map = mapper.follow(frame)?;
+    if map.is_none() {
+        let Some(found) = tracker.track(frame)? else { return Ok(None) };
+        map = mapper.start(frame, &found)?;
+        if map.is_none() {
+            return Ok(Some((found, None)));
+        }
+    }
+    Ok(map.map(|map| (Found::from_map(&map), Some(map))))
+}
+
+/// How far any part of the face has moved. Lips count too, so lipstick keeps up with talking.
+fn furthest(a: &Sighting, b: &Sighting) -> f32 {
+    let far = |[ax, ay]: [f32; 2], [bx, by]: [f32; 2]| (ax - bx).hypot(ay - by);
+    match (&a.map, &b.map) {
+        (Some(a), Some(b)) => a.iter().zip(b).map(|(a, b)| far(*a, *b)).fold(0.0, f32::max),
+        _ => far([a.face.x, a.face.y], [b.face.x, b.face.y]),
     }
 }
 

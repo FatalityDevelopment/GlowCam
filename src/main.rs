@@ -6,6 +6,8 @@ mod demo;
 mod detect;
 mod face;
 mod filter;
+mod light;
+mod mesh;
 mod ml;
 mod segment;
 mod selftest;

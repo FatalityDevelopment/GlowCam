@@ -27,8 +27,17 @@ pub const WALL: [u32; 4] = [60, 60, 200, 200];
 #[cfg(test)]
 pub const EYE: [u32; 4] = [552, 296, 598, 304];
 
+/// Without a face map, as when only the detector has seen it.
+#[cfg(test)]
 pub fn sighting() -> Sighting {
-    Sighting::new(&frame(0), Found { face: FACE, points: POINTS })
+    Sighting::new(&frame(0), Found { face: FACE, points: POINTS }, None)
+}
+
+/// The drawn face with its face map, as the real models see it.
+pub fn mapped() -> Sighting {
+    let (frame, found) = (frame(0), Found { face: FACE, points: POINTS });
+    let map = crate::mesh::Mapper::new().and_then(|mut m| m.start(&frame, &found)).ok().flatten();
+    Sighting::new(&frame, found, map)
 }
 
 /// Who is person and who is background, at the size a background model would give: 255 is person.

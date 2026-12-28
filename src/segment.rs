@@ -107,6 +107,11 @@ mod tests {
         time("shrink", &mut || drop(frame.shrink(WIDTH, HEIGHT, (0.0, 0.0), (5.0, 5.0))));
         time("outline engine", &mut || drop(segmenter.model.run(&input).unwrap()));
         time("outline in all", &mut || drop(segmenter.person(&frame).unwrap()));
-        time("face in all", &mut || drop(detector.track(&frame).unwrap()));
+        time("face in all", &mut || assert!(detector.track(&frame).unwrap().is_some()));
+        let found = detector.track(&frame).unwrap().unwrap();
+        let mut mapper = crate::mesh::Mapper::new().unwrap();
+        mapper.start(&frame, &found).unwrap().unwrap();
+        time("face map picture", &mut || assert!(!mapper.cut_again(&frame).is_empty()));
+        time("face map in all", &mut || assert!(mapper.follow(&frame).unwrap().is_some()));
     }
 }

@@ -31,7 +31,16 @@ impl App {
             section(ui, "Eyes and teeth");
             amount(ui, "Brighten eyes", &mut look.eyes, 0.0);
             amount(ui, "Whiten teeth", &mut look.teeth, 0.0);
+            section(ui, "Makeup");
+            tint(ui, "Lipstick", &mut look.lips, &mut look.lip_colour);
+            tint(ui, "Blush", &mut look.blush, &mut look.blush_colour);
+            tint(ui, "Eye colour", &mut look.iris, &mut look.iris_colour);
+            section(ui, "Shape");
+            amount(ui, "Bigger eyes", &mut look.big_eyes, 0.0);
+            amount(ui, "Slimmer face", &mut look.slim, 0.0);
             section(ui, "Light and colour");
+            amount(ui, "Auto light", &mut look.auto_light, 0.0);
+            amount(ui, "Less grain", &mut look.grain, 0.0);
             amount(ui, "Face light", &mut look.light, 0.0);
             amount(ui, "Glow", &mut look.glow, 0.0);
             amount(ui, "Warmth", &mut look.warmth, -1.0);
@@ -43,6 +52,13 @@ impl App {
 
         let look = &mut self.look;
         section(ui, "View");
+        ui.horizontal(|ui| {
+            let hint = "Zooms in on your face and follows it when you move.";
+            ui.checkbox(&mut look.framing, "Auto framing").on_hover_text(hint);
+            if look.framing {
+                ui.add(Slider::new(&mut look.framing_close, 0.0..=1.0).show_value(false).text("Closer"));
+            }
+        });
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut look.mirror, "Mirror");
             ui.checkbox(&mut look.split, "Before / after");
@@ -150,7 +166,7 @@ impl App {
         match self.look.back {
             Back::Blur => amount(ui, "Blur", &mut self.look.back_blur, 0.0),
             Back::Colour => {
-                ui.color_edit_button_rgb(&mut self.look.back_colour);
+                swatch(ui, &mut self.look.back_colour);
             }
             Back::Picture => {
                 ui.horizontal(|ui| {
@@ -225,7 +241,7 @@ impl App {
         let (mut again, mut told) = (false, None);
         ui.horizontal(|ui| {
             let name = cameras.iter().find(|(_, id)| *id == using).map_or("", |(name, _)| name);
-            egui::ComboBox::from_id_salt("camera").width(200.0).truncate().selected_text(name).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("camera").width(190.0).truncate().selected_text(name).show_ui(ui, |ui| {
                 for (name, id) in &cameras {
                     if ui.selectable_label(*id == using, name).clicked() && *id != using {
                         self.settings.camera = Some(id.clone());
@@ -233,7 +249,7 @@ impl App {
                     }
                 }
             });
-            again |= ui.button("⟳").on_hover_text("Look for cameras again").clicked();
+            again |= ui.button("Refresh").on_hover_text("Look for cameras again").clicked();
         });
         if self.settings.camera.as_ref().is_some_and(|id| *id != using) && !again {
             ui.weak("The camera you chose is not plugged in, so another one is used.");
@@ -288,6 +304,21 @@ fn amount(ui: &mut egui::Ui, label: &str, value: &mut f32, min: f32) {
         .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
         .custom_parser(|s| s.trim_end_matches('%').trim().parse::<f64>().ok().map(|v| v / 100.0));
     ui.add(percent.text(label));
+}
+
+fn tint(ui: &mut egui::Ui, label: &str, value: &mut f32, colour: &mut [f32; 3]) {
+    ui.horizontal(|ui| {
+        amount(ui, label, value, 0.0);
+        swatch(ui, colour);
+    });
+}
+
+/// Only writes the colour back when it was changed: the round trip through bytes is not exact.
+fn swatch(ui: &mut egui::Ui, colour: &mut [f32; 3]) {
+    let mut bytes = colour.map(|v| (v * 255.0).round() as u8);
+    if ui.color_edit_button_srgb(&mut bytes).changed() {
+        *colour = bytes.map(|v| f32::from(v) / 255.0);
+    }
 }
 
 /// Auto exposure slows the camera right down in a dim room. This trades some light for 30 fps.

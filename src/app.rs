@@ -3,7 +3,8 @@
 use crate::camera::{Camera, Command};
 use crate::demo;
 use crate::face::{Sighting, Steady};
-use crate::filter::{Back, Filter, Look};
+use crate::filter::{Back, Filter, Look, Scene};
+use crate::light::{Framing, Light};
 use crate::settings::{self, Kept, Preset, Settings};
 use crate::tray::{self, Tray, Wish};
 use crate::vcam::{Setup, VirtualCamera};
@@ -22,8 +23,12 @@ pub struct Start {
     pub hidden: bool,
 }
 
-pub const BUILT_IN: [(&str, Look); 3] =
-    [("Natural", Look::NATURAL), ("Soft", Look::SOFT), ("Studio", Look::STUDIO)];
+pub const BUILT_IN: [(&str, Look); 4] = [
+    ("Natural", Look::NATURAL),
+    ("Soft", Look::SOFT),
+    ("Studio", Look::STUDIO),
+    ("Glam", Look::GLAM),
+];
 
 pub struct App {
     ctx: egui::Context,
@@ -39,6 +44,11 @@ pub struct App {
     drawn: Look,
     redraw: bool,
     fps: f32,
+    /// What the room's light needs, and what is applied while easing towards it.
+    light_goal: Light,
+    light: Light,
+    framing: Framing,
+    measured: Instant,
     pub backdrop_problem: String,
     pub virtual_camera: VirtualCamera,
 
@@ -87,6 +97,10 @@ impl App {
             drawn: look,
             redraw: true,
             fps: 0.0,
+            light_goal: Light::default(),
+            light: Light::default(),
+            framing: Framing::default(),
+            measured: Instant::now() - Duration::from_secs(1),
             backdrop_problem: String::new(),
             virtual_camera: VirtualCamera::new(),
             saved: settings.clone(),
@@ -109,7 +123,7 @@ impl App {
             app.load_backdrop(&path);
         }
         if start.demo {
-            app.demo_face = Some(demo::sighting());
+            app.demo_face = Some(demo::mapped());
             app.show(&demo::frame(1));
             app.filter.set_person(&app.render.device, &app.render.queue, &demo::person());
         } else {
@@ -189,6 +203,12 @@ impl App {
             } else {
                 self.filter.forget_person(&self.render.device, &self.render.queue);
             }
+            let exact = self.look.is_exact();
+            camera.shared.want_exact.store(exact, Ordering::Relaxed);
+            if exact && !wanted {
+                let checked = camera.shared.checked.lock().unwrap().clone();
+                frame = checked.or(frame);
+            }
             seen = *camera.shared.sighting.lock().unwrap();
             if let Some(frame) = frame.filter(|f| f.seq != self.last_seq) {
                 fresh = true;
@@ -198,6 +218,15 @@ impl App {
                 self.fps += (1.0 / dt - self.fps) * 0.05;
                 self.show(&frame);
                 self.steady.update(seen, dt);
+                // The light in a room changes slowly, so looking a few times a second is plenty.
+                if self.measured.elapsed() > Duration::from_millis(250) {
+                    self.measured = Instant::now();
+                    self.light_goal = Light::measure(&frame);
+                }
+                let first = self.light == Light::default();
+                let t = if first { 1.0 } else { 1.0 - (-dt / 1.2).exp() };
+                self.light = self.light.towards(self.light_goal, t);
+                self.framing.follow(seen.map(|s| s.face), self.look.framing, self.look.framing_close, dt);
             }
         }
         let (face, presence) =
@@ -209,7 +238,8 @@ impl App {
         }
         (self.drawn, self.redraw) = (self.look, false);
         let (device, queue) = (&self.render.device, &self.render.queue);
-        self.filter.render(device, queue, &self.look, face, presence, viewer.is_some());
+        let scene = Scene { face, presence, light: self.light, view: self.framing.view() };
+        self.filter.render(device, queue, &self.look, &scene, viewer.is_some());
         if let Some(viewer) = viewer {
             self.filter.sent(device, |picture| viewer.write(picture));
         }

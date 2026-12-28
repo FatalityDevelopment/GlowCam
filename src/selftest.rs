@@ -2,7 +2,7 @@
 //! pictures, to glowcam-selftest.txt.
 
 use crate::camera::{Camera, Command, SMOOTH_EXPOSURE};
-use crate::filter::{Filter, Look, headless};
+use crate::filter::{Filter, Look, Scene, headless};
 use eframe::wgpu;
 use std::fmt::Write;
 use std::sync::atomic::Ordering;
@@ -41,7 +41,7 @@ fn report(quick: bool) -> String {
             let face = *shared.sighting.lock().unwrap();
             let t = Instant::now();
             filter.upload(&device, &queue, &frame);
-            filter.render(&device, &queue, &Look::NATURAL, face, 1.0, false);
+            filter.render(&device, &queue, &Look::NATURAL, &Scene::whole(face, 1.0), false);
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
             times.push(t.elapsed().as_secs_f64() * 1000.0);
         }

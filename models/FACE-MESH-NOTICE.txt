@@ -1,0 +1,5 @@
+face_landmarks.onnx is MediaPipe Face Mesh V2 by Google (Geng Yan, Ivan Grishchenko), licensed under the
+Apache License, Version 2.0: https://www.apache.org/licenses/LICENSE-2.0
+
+Converted to ONNX, with no other change, by https://huggingface.co/naklitechie/face-landmarks-onnx
+SHA-256: f38c3321ceffbc9e95103480ad38cc3f52e7e1bde2bcee7cd9355d0b9138ac0c

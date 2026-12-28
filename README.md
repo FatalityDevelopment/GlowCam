@@ -4,6 +4,11 @@ A webcam studio for Windows: live face filters and camera controls, all on your 
 
 ## Works now
 - Live preview with the camera's own controls (exposure, white balance and so on)
+- Your settings, your own looks and each camera's controls are remembered
+- Runs beside the clock if you like, with the webcam off until an app uses it, and can start with Windows
+- Hotkeys in every app: Ctrl+Alt+1 to 9 for looks, Ctrl+Alt+F for filters, Ctrl+Alt+B for blur
+- Makeup that follows your face: lipstick, blush and eye colour. Also bigger eyes and a slimmer face, off to begin with
+- Auto light evens out a dark or yellow room, Less grain cleans up a dim picture, and Auto framing follows you
 - Smooth motion: keeps 30 fps in a dim room, and comes on by itself when the webcam slows down
 - Background: blur it, make it one colour, or put your own JPG or PNG behind you
 - Filters on the graphics card: skin smoothing, spot removal, brighter eyes, whiter teeth, face light, glow, warmth, contrast
@@ -23,7 +28,7 @@ Zoom or Discord, while GlowCam is running.
 `link` is the memory both sides share, and `vcam` is the camera that Windows loads.
 
 ## Models
-Both are built into the app and run on your own processor, with the AI engine that comes with Windows. No picture
+All three are built into the app and run on your own processor, with the AI engine that comes with Windows. No picture
 leaves the PC. The engine is held to one thread: by default it keeps every core busy for almost no gain.
 
 The face is found by [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), a small MIT-licensed
@@ -31,10 +36,23 @@ model. The background is found by Google's
 [MediaPipe selfie model](https://huggingface.co/onnx-community/mediapipe_selfie_segmentation_landscape), under the
 Apache 2.0 licence. It gives a rough outline, and the graphics card redraws the edge from the picture.
 
+Lips, eyes and irises are found by Google's
+[MediaPipe Face Mesh V2](https://storage.googleapis.com/mediapipe-assets/Model%20Card%20MediaPipe%20Face%20Mesh%20V2.pdf),
+Apache 2.0, in this [ONNX conversion](https://huggingface.co/naklitechie/face-landmarks-onnx). It says where things are on
+a face, not whose face it is. It runs for every picture while makeup is on and less often otherwise.
+
+Auto light goes by the room, never by the face, so it does not push anyone's skin towards a "right" colour.
+
+## Settings
+They are kept in `%APPDATA%\GlowCam\settings.json`. Set `GLOWCAM_SETTINGS` to another path to run a test copy that leaves
+them alone.
+
 ## Run
 ```
 cargo run --release                # the app
 cargo run --release -- --demo      # a drawn face instead of the camera
+cargo run --release -- --blur      # start with the background blurred
+cargo run --release -- --hidden    # start as an icon beside the clock
 cargo run --release -- --selftest  # camera and speed numbers, written to glowcam-selftest.txt
                                    # add --quick to leave the camera's settings alone
 cargo test --release
@@ -44,4 +62,4 @@ cargo test --release -- --ignored --nocapture  # speed, and sample pictures in t
 ```
 
 ## Next
-1. Makeup
+1. Glasses, hats and other stickers
