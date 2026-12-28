@@ -8,13 +8,14 @@ use std::fmt::Write;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-pub fn run() {
-    let report = report();
+/// `quick` leaves the camera's settings alone, so it can run beside an open GlowCam window.
+pub fn run(quick: bool) {
+    let report = report(quick);
     println!("{report}");
     let _ = std::fs::write("glowcam-selftest.txt", report);
 }
 
-fn report() -> String {
+fn report(quick: bool) -> String {
     let mut out = String::new();
     let Some((device, queue, gpu)) = headless() else {
         return "No graphics device was found.".into();
@@ -62,12 +63,26 @@ fn report() -> String {
     }
     let each = shared.face_micros.load(Ordering::Relaxed) as f64 / 1000.0 / checks.max(1) as f64;
     let _ = writeln!(out, "face checks   {checks}, face found in {found}, {each:.1} ms each");
+    shared.want_cutout.store(true, Ordering::Relaxed);
+    std::thread::sleep(Duration::from_secs(4));
+    let cutout = shared.cutout.lock().unwrap().clone();
+    shared.want_cutout.store(false, Ordering::Relaxed);
+    let cutouts = shared.cutouts.load(Ordering::Relaxed);
+    let each = shared.cutout_micros.load(Ordering::Relaxed) as f64 / 1000.0 / cutouts.max(1) as f64;
+    let _ = writeln!(out, "backgrounds   {cutouts} outlines, {each:.1} ms each");
+    if let Some(cutout) = cutout {
+        let mask = &cutout.mask.2;
+        let person = mask.iter().filter(|v| **v > 127).count() * 100 / mask.len().max(1);
+        let light: u64 = cutout.frame.data.chunks_exact(4).map(|px| u64::from(px[1])).sum();
+        let light = light * 4 * 100 / 255 / cutout.frame.data.len().max(1) as u64;
+        let _ = writeln!(out, "in view       person fills {person}%, picture is {light}% bright");
+    }
     let exposure = |command| {
         let _ = camera.commands.send(command);
         std::thread::sleep(Duration::from_secs(1));
     };
     let had = shared.controls.lock().unwrap().iter().find(|c| c.name == "Exposure").cloned();
-    if let Some(had) = had {
+    if let Some(had) = had.filter(|_| !quick) {
         exposure(Command::Value("Exposure", SMOOTH_EXPOSURE));
         let (before, t) = (shared.frames.load(Ordering::Relaxed), Instant::now());
         std::thread::sleep(Duration::from_secs(3));

@@ -74,7 +74,16 @@ impl App {
     fn update_picture(&mut self) {
         let mut seen = self.demo_face;
         if let Some(camera) = &self.camera {
-            let frame = camera.shared.frame.lock().unwrap().clone();
+            let mut frame = camera.shared.frame.lock().unwrap().clone();
+            let wanted = self.look.on && self.look.back != Back::Real;
+            camera.shared.want_cutout.store(wanted, Ordering::Relaxed);
+            let cutout = if wanted { camera.shared.cutout.lock().unwrap().clone() } else { None };
+            if let Some(cutout) = cutout {
+                if cutout.frame.seq != self.last_seq {
+                    self.filter.set_person(&self.render.device, &self.render.queue, &cutout.mask);
+                }
+                frame = Some(cutout.frame);
+            }
             seen = *camera.shared.sighting.lock().unwrap();
             if let Some(frame) = frame.filter(|f| f.seq != self.last_seq) {
                 self.last_seq = frame.seq;
@@ -178,9 +187,7 @@ impl App {
             amount(ui, "Contrast", &mut look.contrast, 0.0);
         });
 
-        if self.filter.has_person() {
-            self.background(ui);
-        }
+        self.background(ui);
 
         let look = &mut self.look;
         section(ui, "View");
@@ -225,6 +232,10 @@ impl eframe::App for App {
                 "Demo picture".to_owned()
             } else if self.camera.as_ref().is_some_and(|c| c.shared.tracker_broken.load(Ordering::Relaxed)) {
                 format!("{:.0} fps, face tracking is not working, so skin filters are off", self.fps)
+            } else if self.look.back != Back::Real
+                && self.camera.as_ref().is_some_and(|c| c.shared.cutout_broken.load(Ordering::Relaxed))
+            {
+                format!("{:.0} fps, the background filter is not working, so your real room is showing", self.fps)
             } else if self.steady.presence > 0.5 {
                 format!("{:.0} fps, face found", self.fps)
             } else {

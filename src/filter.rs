@@ -97,7 +97,7 @@ impl Look {
     fn uniform(&self, face: Option<Sighting>, presence: f32, w: u32, h: u32) -> [f32; SETTINGS] {
         let k = if self.on { 1.0 } else { 0.0 };
         let flag = |b: bool| if b { 1.0 } else { 0.0 };
-        let (f, skin) = face.map_or(([0.5, 0.5, 0.2, 0.3], [0.5, 0.5]), |s| {
+        let (f, skin) = face.map_or(([0.5, 0.5, 0.2, 0.3], [0.5; 3]), |s| {
             // The box runs from forehead to chin; the oval reaches a little past it.
             let b = s.face;
             ([b.x + b.w * 0.5, b.y + b.h * 0.48, b.w * 0.62, b.h * 0.64], s.skin)
@@ -115,7 +115,7 @@ impl Look {
             p[0][0], p[0][1], p[1][0], p[1][1],
             p[3][0], p[3][1], p[4][0], p[4][1],
             self.eyes * k, self.teeth * k, self.spots * k, 0.0,
-            p[2][0], p[2][1], 0.0, 0.0,
+            p[2][0], p[2][1], skin[2], 0.0,
             if self.on { self.back as u8 as f32 } else { 0.0 }, self.back_blur, 0.0, 0.0,
             r, g, b, 0.0,
         ]
@@ -260,10 +260,6 @@ impl Filter {
         }
         write(queue, &self.person, mask);
         self.has_person = true;
-    }
-
-    pub fn has_person(&self) -> bool {
-        self.has_person
     }
 
     /// The picture shown behind the person: RGBA, already cropped to the camera's shape.
@@ -451,11 +447,14 @@ mod tests {
     use crate::demo;
 
     fn draw(look: &Look, face: Option<Sighting>) -> (Frame, Vec<u8>) {
+        draw_on(demo::frame(1), &demo::person(), look, face)
+    }
+
+    fn draw_on(frame: Frame, person: &(u32, u32, Vec<u8>), look: &Look, face: Option<Sighting>) -> (Frame, Vec<u8>) {
         let (device, queue, _) = headless().expect("a graphics device");
-        let frame = demo::frame(1);
         let mut filter = Filter::new(&device);
         filter.upload(&device, &queue, &frame);
-        filter.set_person(&device, &queue, &demo::person());
+        filter.set_person(&device, &queue, person);
         filter.set_backdrop(&device, &queue, 2, 1, &[200, 40, 40, 255, 40, 40, 200, 255]);
         filter.render(&device, &queue, look, face, 1.0);
 
@@ -714,6 +713,47 @@ mod tests {
                 .collect();
             times.sort_by(f64::total_cmp);
             println!("{gpu}, {name}: {:.2} ms typical, {:.2} ms slowest 5%", times[100], times[190]);
+        }
+    }
+
+    /// The whole chain on a photo of your own: set GLOWCAM_PHOTO to its path, then run the ignored
+    /// tests. The pictures go to target/looks.
+    #[test]
+    #[ignore = "needs a photo"]
+    fn draw_photo() {
+        let Ok(path) = std::env::var("GLOWCAM_PHOTO") else { return };
+        let photo = image::open(path).unwrap();
+        let photo = photo.resize_to_fill(1280, 720, image::imageops::FilterType::CatmullRom).into_rgba8();
+        let frame = || {
+            let mut data = photo.as_raw().clone();
+            data.chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
+            Frame { width: 1280, height: 720, data, seq: 1 }
+        };
+        let face = crate::detect::Detector::new().unwrap().track(&frame()).unwrap();
+        println!("face: {face:?}");
+        let face = face.map(|f| Sighting::new(&frame(), f));
+        let mut segmenter = crate::segment::Segmenter::new().unwrap();
+        let mut mask = Vec::new();
+        for _ in 0..10 {
+            let t = std::time::Instant::now();
+            mask = segmenter.person(&frame()).unwrap();
+            println!("outline: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let person = (crate::segment::WIDTH as u32, crate::segment::HEIGHT as u32, mask);
+        std::fs::create_dir_all("target/looks").unwrap();
+        let base = Look { mirror: false, ..Look::NATURAL };
+        for (name, look) in [
+            ("before", Look { on: false, ..base }),
+            ("natural", base),
+            ("studio", Look { mirror: false, ..Look::STUDIO }),
+            ("skin", Look { show_mask: true, ..base }),
+            ("blur", Look { back: Back::Blur, back_blur: 1.0, ..base }),
+            ("colour", Look { back: Back::Colour, ..base }),
+        ] {
+            let (_, mut out) = draw_on(frame(), &person, &look, face);
+            out.chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
+            let to = format!("target/looks/photo-{name}.png");
+            image::save_buffer(to, &out, 1280, 720, image::ExtendedColorType::Rgba8).unwrap();
         }
     }
 }

@@ -7,7 +7,7 @@ struct Settings {
     eyes: vec4f,    // left eye, right eye
     mouth: vec4f,   // left corner, right corner
     fix: vec4f,     // eyes, teeth, spots
-    nose: vec4f,    // tip x, tip y
+    nose: vec4f,    // tip x, tip y, brightness of the skin
     back: vec4f,    // 0 as it is, 1 blurred, 2 colour, 3 picture; then blur strength
     back_colour: vec4f,
 }
@@ -79,9 +79,14 @@ fn face_area(uv: vec2f) -> f32 {
     return (1.0 - smoothstep(0.8, 1.15, d)) * s.skin.z;
 }
 
+// Brown hair can have the same tint as skin, but it is much darker.
+fn not_hair(colour: vec3f) -> f32 {
+    return smoothstep(0.28, 0.5, luma(colour) / max(s.nose.z, 0.05));
+}
+
 fn skin_area(uv: vec2f, colour: vec3f) -> f32 {
     let away = length((chroma(colour) - s.skin.xy) * vec2f(1.0, 1.2));
-    return face_area(uv) * (1.0 - smoothstep(0.035, 0.085, away));
+    return face_area(uv) * (1.0 - smoothstep(0.035, 0.085, away)) * not_hair(colour);
 }
 
 // How far a point is from a feature, in its own size, following the tilt of the head.
@@ -160,22 +165,49 @@ fn back_v(in: Out) -> @location(0) vec4f {
     return back_blur(in.uv, vec2f(0.0, 1.0), false);
 }
 
-// The person outline is coarse. Nearby outline samples count more when their colour matches this
-// pixel, which pulls the edge onto the real edge in the picture.
-fn person_here(uv: vec2f, colour: vec3f) -> f32 {
-    let step = 0.5 / vec2f(textureDimensions(person));
+// The person outline is coarse, so it is redrawn from the picture. Around each pixel it takes the
+// usual colour of the person and of the background. Where the outline is unsure, the pixel's own
+// colour says how much of each it is, which brings out strands of hair.
+// Returns how much is person, and in rgb what to add to remove the old background's tint.
+fn cut(uv: vec2f, colour: vec3f) -> vec4f {
+    let step = 0.8 / vec2f(textureDimensions(person));
     var sum = 0.0;
     var total = 0.0;
+    var plain = 0.0;
+    var plain_total = 0.0;
+    var front = vec4f(0.0);
+    var behind = vec4f(0.0);
     for (var y = -3; y <= 3; y++) {
         for (var x = -3; x <= 3; x++) {
             let at = uv + vec2f(f32(x), f32(y)) * step;
-            let d = textureSampleLevel(soft, samp, at, 0.0).rgb - colour;
-            let w = exp(-f32(x * x + y * y) / 7.0) * (exp(-dot(d, d) / 0.012) + 0.002);
-            sum += textureSampleLevel(person, samp, at, 0.0).r * w;
-            total += w;
+            let there = textureSampleLevel(soft, samp, at, 0.0).rgb;
+            let m = textureSampleLevel(person, samp, at, 0.0).r;
+            let d = there - colour;
+            let near = exp(-f32(x * x + y * y) / 7.0);
+            let alike = near * (exp(-dot(d, d) / 0.012) + 0.002);
+            sum += m * alike;
+            total += alike;
+            plain += m * near;
+            plain_total += near;
+            front += vec4f(there, 1.0) * smoothstep(0.7, 0.98, m) * near;
+            behind += vec4f(there, 1.0) * (1.0 - smoothstep(0.02, 0.3, m)) * near;
         }
     }
-    return smoothstep(0.3, 0.7, sum / total);
+    let guess = smoothstep(0.35, 0.75, sum / total);
+    if front.a < 0.02 || behind.a < 0.02 { return vec4f(vec3f(0.0), guess); }
+
+    let f = front.rgb / front.a;
+    let b = behind.rgb / behind.a;
+    let gap = f - b;
+    let coverage = plain / plain_total;
+    // Kept near the outline, or a dark shelf behind dark hair would count as hair.
+    let measured = clamp(smoothstep(0.1, 0.9, dot(colour - b, gap) / max(dot(gap, gap), 0.0001)),
+        coverage * 2.2 - 1.2, coverage * 2.2);
+    let unsure = smoothstep(0.03, 0.2, coverage) * (1.0 - smoothstep(0.8, 0.97, coverage));
+    let distinct = smoothstep(0.02, 0.12, dot(gap, gap));
+    let here = mix(guess, measured, unsure * distinct);
+    let tint = (colour - b) * (1.0 - here) / max(here, 0.35) * distinct;
+    return vec4f(tint, here);
 }
 
 @fragment
@@ -193,8 +225,8 @@ fn finish(in: Out) -> @location(0) vec4f {
         + textureSampleLevel(src, samp, uv + t * vec2f(-1.0, -1.0), 0.0).rgb) * 0.25;
     let detail = original - near;
 
-    let eye = eye_area(uv, vec2f(0.25, 0.14), 0.0);
-    let mouth = mouth_area(uv, vec2f(0.56, 0.3));
+    let eye = eye_area(uv, vec2f(0.29, 0.18), 0.0);
+    let mouth = mouth_area(uv, vec2f(0.62, 0.34));
     let skin = skin_area(uv, base) * (1.0 - eye) * (1.0 - mouth * 0.8);
     var c = mix(original, base + detail * s.skin.w, skin * s.look.x);
 
@@ -230,7 +262,7 @@ fn finish(in: Out) -> @location(0) vec4f {
     if s.fix.y > 0.0 {
         // Teeth are less red than skin, unlike lips, and not dark, unlike the inside of the mouth.
         let paler = s.skin.y - chroma(original).y;
-        let tooth = mouth_area(uv, vec2f(0.48, 0.24)) * smoothstep(0.015, 0.045, paler)
+        let tooth = mouth_area(uv, vec2f(0.56, 0.28)) * smoothstep(0.015, 0.045, paler)
             * smoothstep(0.2, 0.4, luma(original)) * s.fix.y;
         c = mix(c, vec3f(luma(c)), tooth * 0.7);
         c += c * (1.0 - c) * tooth * 0.4;
@@ -239,13 +271,15 @@ fn finish(in: Out) -> @location(0) vec4f {
     // Face light: lifts the midtones and leaves black and white where they are.
     // Only on the face itself, or the wall beside the jaw would glow.
     let away = length(chroma(base) - s.skin.xy);
-    let lit = max(1.0 - smoothstep(0.05, 0.11, away), max(eye, mouth));
+    let lit = max((1.0 - smoothstep(0.05, 0.11, away)) * not_hair(base), max(eye, mouth));
     let lift = s.look.y * 0.45 * face_area(uv) * lit;
     c += c * (1.0 - c) * lift;
 
     var here = 1.0;
     if s.back.x > 0.5 {
-        here = person_here(uv, original);
+        let edge = cut(uv, original);
+        here = edge.a;
+        c = clamp(c + edge.rgb, vec3f(0.0), vec3f(1.0));
         var behind = s.back_colour.rgb;
         if s.back.x < 1.5 {
             let b = textureSampleLevel(blurred, samp, uv, 0.0);

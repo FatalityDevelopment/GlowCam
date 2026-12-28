@@ -6,6 +6,7 @@ mod demo;
 mod detect;
 mod face;
 mod filter;
+mod segment;
 mod selftest;
 
 use eframe::{egui, egui_wgpu, wgpu};
@@ -13,7 +14,7 @@ use eframe::{egui, egui_wgpu, wgpu};
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--selftest") {
-        selftest::run();
+        selftest::run(args.iter().any(|a| a == "--quick"));
         return Ok(());
     }
     let demo = args.iter().any(|a| a == "--demo");

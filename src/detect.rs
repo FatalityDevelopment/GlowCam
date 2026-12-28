@@ -13,6 +13,8 @@ const MIN_SCORE: f32 = 0.6;
 
 pub struct Detector {
     model: Arc<TypedRunnableModel>,
+    last: Option<FaceBox>,
+    checks: u32,
 }
 
 impl Detector {
@@ -26,12 +28,47 @@ impl Detector {
             .with_input_fact(0, f32::fact(shape).into())?
             .into_optimized()?
             .into_runnable()?;
-        Ok(Self { model })
+        Ok(Self { model, last: None, checks: 0 })
     }
 
-    /// The largest face, in pixels of the frame.
-    pub fn largest(&self, frame: &Frame) -> TractResult<Option<Found>> {
-        let (input, scale) = shrink(frame);
+    /// The largest face, in pixels of the frame. Once found, only the area around it is searched:
+    /// it fills more of the model's view, so the eyes and mouth are placed more exactly.
+    pub fn track(&mut self, frame: &Frame) -> TractResult<Option<Found>> {
+        self.checks += 1;
+        // Now and then the whole picture is searched again, in case someone nearer has arrived.
+        let near = self.last.filter(|_| self.checks % 60 != 0);
+        let mut found = match near {
+            Some(face) => self.close_up(frame, face)?,
+            None => None,
+        };
+        if found.is_none() {
+            found = match self.largest(frame)? {
+                Some(rough) => self.close_up(frame, rough.face)?.or(Some(rough)),
+                None => None,
+            };
+        }
+        self.last = found.map(|f| f.face);
+        Ok(found)
+    }
+
+    fn close_up(&self, frame: &Frame, face: FaceBox) -> TractResult<Option<Found>> {
+        let scale = (face.h * 1.7 / HEIGHT as f32).max(0.5);
+        let from = (
+            face.x + face.w / 2.0 - scale * WIDTH as f32 / 2.0,
+            face.y + face.h / 2.0 - scale * HEIGHT as f32 / 2.0,
+        );
+        self.search(frame, from, scale)
+    }
+
+    fn largest(&self, frame: &Frame) -> TractResult<Option<Found>> {
+        let (fw, fh) = (frame.width as f32, frame.height as f32);
+        // One scale for both directions keeps the face's shape; spare room stays black.
+        let scale = (fw / WIDTH as f32).max(fh / HEIGHT as f32);
+        self.search(frame, (0.0, 0.0), scale)
+    }
+
+    fn search(&self, frame: &Frame, from: (f32, f32), scale: f32) -> TractResult<Option<Found>> {
+        let input = frame.shrink(WIDTH, HEIGHT, from, (scale, scale));
         let input = Tensor::from_shape(&[1, 3, HEIGHT, WIDTH], &input)?;
         let out = self.model.run(tvec!(input.into()))?;
 
@@ -61,42 +98,8 @@ impl Detector {
                 }
             }
         }
-        Ok(best.map(|b| b.scaled(scale, scale)))
+        Ok(best.map(|b| b.scaled(scale, scale).moved(from.0, from.1)))
     }
-}
-
-/// Shrinks the frame to the model's size, averaging so nothing is skipped. Any spare room on the
-/// right or bottom stays black. Returns separate B, G and R pictures and the scale back up.
-fn shrink(frame: &Frame) -> (Vec<f32>, f32) {
-    let (fw, fh) = (frame.width as usize, frame.height as usize);
-    let scale = (fw as f32 / WIDTH as f32).max(fh as f32 / HEIGHT as f32);
-    let mut out = vec![0.0; 3 * WIDTH * HEIGHT];
-    let span = |i: usize, limit: usize| {
-        let start = (i as f32 * scale) as usize;
-        (start, (((i + 1) as f32 * scale) as usize).max(start + 1).min(limit))
-    };
-    for y in 0..HEIGHT {
-        let (y0, y1) = span(y, fh);
-        for x in 0..WIDTH {
-            let (x0, x1) = span(x, fw);
-            if y0 >= y1 || x0 >= x1 {
-                continue;
-            }
-            let mut sum = [0_u32; 3];
-            for row in y0..y1 {
-                for px in frame.data[(row * fw + x0) * 4..(row * fw + x1) * 4].chunks_exact(4) {
-                    for (total, v) in sum.iter_mut().zip(px) {
-                        *total += u32::from(*v);
-                    }
-                }
-            }
-            let count = ((y1 - y0) * (x1 - x0)) as f32;
-            for (channel, total) in sum.into_iter().enumerate() {
-                out[channel * WIDTH * HEIGHT + y * WIDTH + x] = total as f32 / count;
-            }
-        }
-    }
-    (out, scale)
 }
 
 #[cfg(test)]
@@ -107,7 +110,7 @@ mod tests {
     #[test]
     fn finds_the_drawn_face_where_it_is() {
         let Found { face: found, points } =
-            Detector::new().unwrap().largest(&demo::frame(1)).unwrap().expect("a face");
+            Detector::new().unwrap().track(&demo::frame(1)).unwrap().expect("a face");
         for (point, drawn) in points.iter().zip(demo::POINTS) {
             let off = (point[0] - drawn[0]).hypot(point[1] - drawn[1]);
             // A drawing is not a real face, so this only checks each point is the right feature.
@@ -119,11 +122,21 @@ mod tests {
     }
 
     #[test]
+    fn keeps_hold_of_a_face_and_lets_go_when_it_leaves() {
+        let mut detector = Detector::new().unwrap();
+        let first = detector.track(&demo::frame(1)).unwrap().expect("a face").face;
+        let next = detector.track(&demo::frame(2)).unwrap().expect("still a face").face;
+        assert!((first.x - next.x).abs() < 15.0 && (first.w - next.w).abs() < 25.0, "{first:?} {next:?}");
+        let empty = Frame { width: 1280, height: 720, data: vec![128; 1280 * 720 * 4], seq: 3 };
+        assert_eq!(detector.track(&empty).unwrap(), None);
+    }
+
+    #[test]
     fn finds_nothing_on_a_blank_wall() {
         for (width, height) in [(1280, 720), (640, 480)] {
             let data = vec![128; (width * height * 4) as usize];
             let frame = Frame { width, height, data, seq: 1 };
-            assert_eq!(Detector::new().unwrap().largest(&frame).unwrap(), None);
+            assert_eq!(Detector::new().unwrap().track(&frame).unwrap(), None);
         }
     }
 }

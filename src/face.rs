@@ -27,6 +27,14 @@ impl Found {
             points: self.points.map(|p| [p[0] * x, p[1] * y]),
         }
     }
+
+    pub fn moved(self, x: f32, y: f32) -> Self {
+        let f = self.face;
+        Self {
+            face: FaceBox { x: f.x + x, y: f.y + y, ..f },
+            points: self.points.map(|p| [p[0] + x, p[1] + y]),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,8 +42,8 @@ pub struct Sighting {
     /// All positions are 0..1 of the picture.
     pub face: FaceBox,
     pub points: Points,
-    /// Cb and Cr, 0..1, with 0.5 as neutral.
-    pub skin: [f32; 2],
+    /// Cb and Cr, 0..1 with 0.5 as neutral, then brightness.
+    pub skin: [f32; 3],
 }
 
 impl Sighting {
@@ -47,10 +55,10 @@ impl Sighting {
     }
 }
 
-/// Middle Cb and Cr of the cheeks and nose. Measuring the person in front of the camera, rather
+/// Middle Cb, Cr and brightness of the cheeks and nose. Measuring the person in front of the camera, rather
 /// than using a fixed idea of "skin colour", is what makes this work for every skin tone.
-fn skin_tone(bgra: &[u8], width: u32, height: u32, face: FaceBox) -> [f32; 2] {
-    let (mut cb, mut cr) = (Vec::new(), Vec::new());
+fn skin_tone(bgra: &[u8], width: u32, height: u32, face: FaceBox) -> [f32; 3] {
+    let (mut cb, mut cr, mut light) = (Vec::new(), Vec::new(), Vec::new());
     for row in 0..12 {
         for col in 0..16 {
             let x = face.x + face.w * (0.25 + 0.5 * col as f32 / 15.0);
@@ -60,11 +68,12 @@ fn skin_tone(bgra: &[u8], width: u32, height: u32, face: FaceBox) -> [f32; 2] {
             }
             let i = (y as usize * width as usize + x as usize) * 4;
             let [b, g, r] = [bgra[i], bgra[i + 1], bgra[i + 2]].map(|v| f32::from(v) / 255.0);
+            light.push(0.299 * r + 0.587 * g + 0.114 * b);
             cb.push(0.5 - 0.168_736 * r - 0.331_264 * g + 0.5 * b);
             cr.push(0.5 + 0.5 * r - 0.418_688 * g - 0.081_312 * b);
         }
     }
-    [median(&mut cb), median(&mut cr)]
+    [median(&mut cb), median(&mut cr), median(&mut light)]
 }
 
 fn median(values: &mut [f32]) -> f32 {
@@ -109,7 +118,7 @@ impl Steady {
                         points: std::array::from_fn(|i| {
                             std::array::from_fn(|k| mix(old.points[i][k], new.points[i][k], f))
                         }),
-                        skin: [mix(old.skin[0], new.skin[0], s), mix(old.skin[1], new.skin[1], s)],
+                        skin: std::array::from_fn(|i| mix(old.skin[i], new.skin[i], s)),
                     }
                 }
                 _ => new,
@@ -124,7 +133,7 @@ mod tests {
     use super::*;
 
     fn at(x: f32) -> Sighting {
-        Sighting { face: FaceBox { x, y: 0.2, w: 0.3, h: 0.4 }, points: [[x; 2]; 5], skin: [0.45, 0.6] }
+        Sighting { face: FaceBox { x, y: 0.2, w: 0.3, h: 0.4 }, points: [[x; 2]; 5], skin: [0.45, 0.6, 0.5] }
     }
 
     #[test]
@@ -160,9 +169,9 @@ mod tests {
     fn measures_skin_and_ignores_a_face_off_the_edge() {
         let bgra: Vec<u8> = [60, 90, 140, 255].repeat(100 * 100);
         let face = FaceBox { x: 20.0, y: 20.0, w: 50.0, h: 50.0 };
-        let [cb, cr] = skin_tone(&bgra, 100, 100, face);
+        let [cb, cr, _] = skin_tone(&bgra, 100, 100, face);
         assert!(cb < 0.5 && cr > 0.5, "{cb} {cr}");
         let outside = FaceBox { x: -500.0, y: -500.0, w: 50.0, h: 50.0 };
-        assert_eq!(skin_tone(&bgra, 100, 100, outside), [0.5, 0.5]);
+        assert_eq!(skin_tone(&bgra, 100, 100, outside), [0.5; 3]);
     }
 }

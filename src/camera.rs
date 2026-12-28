@@ -3,6 +3,7 @@
 
 use crate::detect::Detector;
 use crate::face::Sighting;
+use crate::segment::{self, Segmenter};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -29,6 +30,50 @@ pub struct Frame {
     pub height: u32,
     pub data: Vec<u8>,
     pub seq: u64,
+}
+
+impl Frame {
+    /// A smaller copy, averaged so nothing is skipped, as separate B, G and R pictures of 0..255.
+    /// It starts at `from` in the frame, and `scale` frame pixels go into one, across and down.
+    /// Anything past the edge of the frame is black.
+    pub fn shrink(&self, width: usize, height: usize, from: (f32, f32), scale: (f32, f32)) -> Vec<f32> {
+        let (fw, fh) = (self.width as usize, self.height as usize);
+        let mut out = vec![0.0; 3 * width * height];
+        let span = |i: usize, from: f32, scale: f32, limit: usize| {
+            let start = (from + i as f32 * scale).floor() as i64;
+            let end = ((from + (i + 1) as f32 * scale).floor() as i64).max(start + 1);
+            (start.clamp(0, limit as i64) as usize, end.clamp(0, limit as i64) as usize)
+        };
+        for y in 0..height {
+            let (y0, y1) = span(y, from.1, scale.1, fh);
+            for x in 0..width {
+                let (x0, x1) = span(x, from.0, scale.0, fw);
+                if y0 >= y1 || x0 >= x1 {
+                    continue;
+                }
+                let mut sum = [0_u32; 3];
+                for row in y0..y1 {
+                    for px in self.data[(row * fw + x0) * 4..(row * fw + x1) * 4].chunks_exact(4) {
+                        for (total, v) in sum.iter_mut().zip(px) {
+                            *total += u32::from(*v);
+                        }
+                    }
+                }
+                let count = ((y1 - y0) * (x1 - x0)) as f32;
+                for (channel, total) in sum.into_iter().enumerate() {
+                    out[(channel * height + y) * width + x] = total as f32 / count;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A frame with the outline of the person in that very frame, so the two never drift apart.
+#[derive(Clone)]
+pub struct Cutout {
+    pub frame: Arc<Frame>,
+    pub mask: Arc<(u32, u32, Vec<u8>)>,
 }
 
 /// Exposure is in powers of two of a second: this is 1/32 s, the longest that still gives 30 fps.
@@ -64,6 +109,12 @@ pub struct Shared {
     /// Facts for the self-test: formats offered, the one chosen, and tracker errors.
     pub notes: Mutex<Vec<String>>,
     pub tracker_broken: AtomicBool,
+    /// Outlines are only worked out while a background is chosen.
+    pub want_cutout: AtomicBool,
+    pub cutout: Mutex<Option<Cutout>>,
+    pub cutouts: AtomicU64,
+    pub cutout_micros: AtomicU64,
+    pub cutout_broken: AtomicBool,
     stop: AtomicBool,
 }
 
@@ -81,7 +132,8 @@ pub struct Camera {
 
 impl Camera {
     /// Opens the first colour camera. `on_frame` runs whenever there is something new to draw.
-    pub fn open(on_frame: impl Fn() + Send + 'static) -> Self {
+    pub fn open(on_frame: impl Fn() + Send + Sync + 'static) -> Self {
+        let on_frame: Arc<dyn Fn() + Send + Sync> = Arc::new(on_frame);
         let shared = Arc::new(Shared::default());
         *shared.status.lock().unwrap() = "Starting the camera…".into();
         let (commands, inbox) = channel();
@@ -115,7 +167,7 @@ fn explain(e: &windows::core::Error) -> String {
     }
 }
 
-fn run(shared: &Arc<Shared>, inbox: &Receiver<Command>, on_frame: &dyn Fn()) -> Result<()> {
+fn run(shared: &Arc<Shared>, inbox: &Receiver<Command>, on_frame: &Arc<dyn Fn() + Send + Sync>) -> Result<()> {
     let settings = MediaCaptureInitializationSettings::new()?;
     settings.SetStreamingCaptureMode(StreamingCaptureMode::Video)?;
     settings.SetMemoryPreference(MediaCaptureMemoryPreference::Cpu)?;
@@ -151,10 +203,15 @@ fn run(shared: &Arc<Shared>, inbox: &Receiver<Command>, on_frame: &dyn Fn()) -> 
     let face_state = shared.clone();
     let faces = std::thread::spawn(move || track_faces(&face_state, &face_rx));
 
-    let result = pump(shared, inbox, on_frame, &reader, &ready, &device, &face_tx);
+    let (cut_tx, cut_rx) = sync_channel(1);
+    let (cut_state, cut_done) = (shared.clone(), on_frame.clone());
+    let cutter = std::thread::spawn(move || cut_out(&cut_state, &cut_rx, &*cut_done));
 
-    drop(face_tx);
+    let result = pump(shared, inbox, &**on_frame, &reader, &ready, &device, &face_tx, &cut_tx);
+
+    drop((face_tx, cut_tx));
     let _ = faces.join();
+    let _ = cutter.join();
     let _ = reader.RemoveFrameArrived(token);
     if let Ok(stop) = reader.StopAsync() {
         let _ = stop.join();
@@ -163,6 +220,7 @@ fn run(shared: &Arc<Shared>, inbox: &Receiver<Command>, on_frame: &dyn Fn()) -> 
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pump(
     shared: &Shared,
     inbox: &Receiver<Command>,
@@ -171,6 +229,7 @@ fn pump(
     ready: &Receiver<()>,
     device: &VideoDeviceController,
     faces: &SyncSender<Arc<Frame>>,
+    cutter: &SyncSender<Arc<Frame>>,
 ) -> Result<()> {
     let mut last = Instant::now();
     while !shared.stop.load(Ordering::Relaxed) {
@@ -208,7 +267,12 @@ fn pump(
         shared.status.lock().unwrap().clear();
         last = Instant::now();
         // The tracker takes the newest frame when it is free; it never holds up the picture.
-        let _ = faces.try_send(frame);
+        let _ = faces.try_send(frame.clone());
+        if shared.want_cutout.load(Ordering::Relaxed) {
+            let _ = cutter.try_send(frame);
+        } else {
+            shared.cutout.lock().unwrap().take();
+        }
         on_frame();
     }
     Ok(())
@@ -268,7 +332,7 @@ fn copy(bitmap: &SoftwareBitmap, seq: u64) -> Result<Frame> {
 }
 
 fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>) {
-    let tracker = match Detector::new() {
+    let mut tracker = match Detector::new() {
         Ok(tracker) => tracker,
         Err(e) => {
             shared.tracker_broken.store(true, Ordering::Relaxed);
@@ -278,7 +342,7 @@ fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>) {
     let mut failed = false;
     while let Ok(frame) = inbox.recv() {
         let began = Instant::now();
-        let found = match tracker.largest(&frame) {
+        let found = match tracker.track(&frame) {
             Ok(found) => found,
             Err(e) => {
                 if !failed {
@@ -297,6 +361,37 @@ fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>) {
             shared.faces_found.fetch_add(1, Ordering::Relaxed);
         }
         *shared.sighting.lock().unwrap() = found.map(|f| Sighting::new(&frame, f));
+    }
+}
+
+fn cut_out(shared: &Shared, inbox: &Receiver<Arc<Frame>>, on_cutout: &dyn Fn()) {
+    let fail = |e: String| {
+        if !shared.cutout_broken.swap(true, Ordering::Relaxed) {
+            shared.note(format!("background finder failed: {e}"));
+        }
+    };
+    let mut segmenter = match Segmenter::new() {
+        Ok(s) => s,
+        Err(e) => return fail(e.to_string()),
+    };
+    let mut last = 0;
+    while let Ok(frame) = inbox.recv() {
+        if frame.seq > last + 15 {
+            segmenter.reset();
+        }
+        last = frame.seq;
+        let began = Instant::now();
+        match segmenter.person(&frame) {
+            Ok(mask) => {
+                shared.cutout_broken.store(false, Ordering::Relaxed);
+                shared.cutout_micros.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                shared.cutouts.fetch_add(1, Ordering::Relaxed);
+                let mask = Arc::new((segment::WIDTH as u32, segment::HEIGHT as u32, mask));
+                *shared.cutout.lock().unwrap() = Some(Cutout { frame, mask });
+                on_cutout();
+            }
+            Err(e) => fail(e.to_string()),
+        }
     }
 }
 
