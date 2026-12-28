@@ -20,6 +20,8 @@ pub struct App {
     look: Look,
     last_seq: u64,
     last_frame: Instant,
+    drawn: Look,
+    redraw: bool,
     fps: f32,
     backdrop: Backdrop,
     virtual_camera: VirtualCamera,
@@ -33,7 +35,7 @@ struct Backdrop {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, demo_mode: bool) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, demo_mode: bool, blur: bool) -> Self {
         let render = cc.wgpu_render_state.clone().expect("the wgpu renderer is always on");
         let mut app = Self {
             filter: Filter::new(&render.device),
@@ -42,9 +44,11 @@ impl App {
             camera: None,
             demo_face: None,
             steady: Steady::default(),
-            look: Look::NATURAL,
+            look: Look { back: if blur { Back::Blur } else { Back::Real }, ..Look::NATURAL },
             last_seq: 0,
             last_frame: Instant::now(),
+            drawn: Look::NATURAL,
+            redraw: true,
             fps: 0.0,
             backdrop: Backdrop::default(),
             virtual_camera: VirtualCamera::new(),
@@ -77,7 +81,10 @@ impl App {
 
     fn update_picture(&mut self) {
         let mut seen = self.demo_face;
-        let mut fresh = self.demo_face.is_some();
+        let mut fresh = self.demo_face.is_some() && self.last_frame.elapsed().as_millis() > 30;
+        if fresh {
+            self.last_frame = Instant::now();
+        }
         if let Some(camera) = &self.camera {
             let mut frame = camera.shared.frame.lock().unwrap().clone();
             let wanted = self.look.back != Back::Real;
@@ -105,6 +112,11 @@ impl App {
         let (face, presence) =
             if self.demo_face.is_some() { (seen, 1.0) } else { (self.steady.face(), self.steady.presence) };
         let viewer = self.virtual_camera.viewer().filter(|_| fresh);
+        // The window is also redrawn for things like the pointer moving. The picture stays then.
+        if !fresh && !self.redraw && self.drawn == self.look {
+            return;
+        }
+        (self.drawn, self.redraw) = (self.look, false);
         let (device, queue) = (&self.render.device, &self.render.queue);
         self.filter.render(device, queue, &self.look, face, presence, viewer.is_some());
         if let Some(viewer) = viewer {
@@ -161,6 +173,7 @@ impl App {
                 self.backdrop.name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 self.backdrop.problem.clear();
                 self.look.back = Back::Picture;
+                self.redraw = true;
             }
             Err(_) => self.backdrop.problem = "That file could not be opened. Use a JPG or PNG picture.".into(),
         }

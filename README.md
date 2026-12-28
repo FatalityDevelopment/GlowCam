@@ -4,7 +4,7 @@ A webcam studio for Windows: live face filters and camera controls, all on your 
 
 ## Works now
 - Live preview with the camera's own controls (exposure, white balance and so on)
-- Smooth motion: keeps 30 fps in a dim room
+- Smooth motion: keeps 30 fps in a dim room, and comes on by itself when the webcam slows down
 - Background: blur it, make it one colour, or put your own JPG or PNG behind you
 - Filters on the graphics card: skin smoothing, spot removal, brighter eyes, whiter teeth, face light, glow, warmth, contrast
 - A virtual camera, so Zoom, Discord and other apps can use the picture
@@ -23,7 +23,8 @@ Zoom or Discord, while GlowCam is running.
 `link` is the memory both sides share, and `vcam` is the camera that Windows loads.
 
 ## Models
-Both are built into the app and run on your own processor. No picture leaves the PC.
+Both are built into the app and run on your own processor, with the AI engine that comes with Windows. No picture
+leaves the PC. The engine is held to one thread: by default it keeps every core busy for almost no gain.
 
 The face is found by [YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet), a small MIT-licensed
 model. The background is found by Google's

@@ -3,7 +3,7 @@
 //! Windows loads the camera from a small file that has to be registered once, with admin rights.
 //! After that, GlowCam switches the camera on while it runs and it disappears when GlowCam closes.
 
-use glowcam_link::{CLSID, Link, NAME};
+use glowcam_link::{CLSID, Link, NAME, VERSION};
 use std::path::PathBuf;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -59,15 +59,15 @@ fn shipped() -> Result<PathBuf, Problem> {
     Ok(std::env::current_exe()?.with_file_name(FILE))
 }
 
-fn registered() -> Option<PathBuf> {
-    let key: HSTRING = format!("{}\\InprocServer32", class_key()).into();
+fn read_value(under: &str, name: PCWSTR) -> Option<String> {
+    let key: HSTRING = format!("{}\\{under}", class_key()).trim_end_matches('\\').into();
     let mut text = [0_u16; 512];
     let mut size = size_of_val(&text) as u32;
     let read = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
             &key,
-            PCWSTR::null(),
+            name,
             RRF_RT_REG_SZ,
             None,
             Some(text.as_mut_ptr().cast()),
@@ -75,17 +75,16 @@ fn registered() -> Option<PathBuf> {
         )
     };
     let length = text.iter().position(|c| *c == 0)?;
-    read.is_ok().then(|| PathBuf::from(String::from_utf16_lossy(&text[..length])))
+    read.is_ok().then(|| String::from_utf16_lossy(&text[..length]))
 }
 
 pub fn setup() -> Setup {
-    let Some(installed) = registered().and_then(|path| std::fs::read(path).ok()) else {
+    if !read_value("InprocServer32", PCWSTR::null()).is_some_and(|path| PathBuf::from(path).exists()) {
         return Setup::Missing;
-    };
-    match shipped().ok().and_then(|path| std::fs::read(path).ok()) {
-        Some(ours) if ours != installed => Setup::Old,
-        _ => Setup::Ready,
     }
+    // The first version did not write its number.
+    let version = read_value("", w!("Version")).unwrap_or("1".into());
+    if version == VERSION.to_string() { Setup::Ready } else { Setup::Old }
 }
 
 /// Runs with admin rights: copies the camera where Windows' camera service can read it, then
@@ -111,7 +110,8 @@ pub fn install() -> Result<(), Problem> {
     };
     let key = class_key();
     let server: HSTRING = format!("{key}\\InprocServer32").into();
-    set(&key.into(), PCWSTR::null(), "GlowCam virtual camera")?;
+    set(&key.clone().into(), PCWSTR::null(), "GlowCam virtual camera")?;
+    set(&key.into(), w!("Version"), &VERSION.to_string())?;
     set(&server, PCWSTR::null(), &to.to_string_lossy())?;
     set(&server, w!("ThreadingModel"), "Both")?;
     Ok(())
@@ -119,7 +119,7 @@ pub fn install() -> Result<(), Problem> {
 
 /// Runs with admin rights: undoes `install`.
 pub fn remove() -> Result<(), Problem> {
-    if registered().is_some() {
+    if read_value("InprocServer32", PCWSTR::null()).is_some() {
         unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, &HSTRING::from(class_key())) }.ok()?;
     }
     let folder = folder()?;

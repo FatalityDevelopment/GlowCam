@@ -16,6 +16,8 @@ use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::core::{HSTRING, Result, w};
 
 pub const CLSID: u128 = 0x7f0c2a5e_93d1_4b86_a4f7_2d61c09be8a3;
+/// Goes up when the camera file changes in a way that needs setting up again.
+pub const VERSION: u32 = 1;
 pub const WIDTH: u32 = 1280;
 pub const HEIGHT: u32 = 720;
 /// One NV12 picture: full-size brightness, then quarter-size colour.

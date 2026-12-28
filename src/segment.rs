@@ -1,27 +1,25 @@
 //! Tells the person from the background with Google's MediaPipe selfie model, built into the app.
 
 use crate::camera::Frame;
-use std::sync::Arc;
-use tract_onnx::prelude::*;
+use crate::ml::Model;
+use windows::core::Result;
 
 const MODEL: &[u8] = include_bytes!("../models/selfie_segmentation_landscape.onnx");
 pub const WIDTH: usize = 256;
 pub const HEIGHT: usize = 144;
 
 pub struct Segmenter {
-    model: Arc<TypedRunnableModel>,
+    model: Model,
     last: Vec<f32>,
 }
 
 impl Segmenter {
-    pub fn new() -> TractResult<Self> {
-        let model = tract_onnx::onnx()
-            .with_ignore_output_shapes(true)
-            .with_ignore_value_info(true)
-            .model_for_read(&mut &*MODEL)?
-            .with_input_fact(0, f32::fact([1, 3, HEIGHT, WIDTH]).into())?
-            .into_optimized()?
-            .into_runnable()?;
+    pub fn new() -> Result<Self> {
+        // The file says it is format 10. Windows knows up to 9, and nothing in it needs newer than 8.
+        let mut onnx = MODEL.to_vec();
+        assert_eq!(onnx[..2], [8, 10], "the model file has changed");
+        onnx[1] = 8;
+        let model = Model::new(&onnx, &[1, 3, HEIGHT as i64, WIDTH as i64], &["alphas"])?;
         Ok(Self { model, last: Vec::new() })
     }
 
@@ -31,7 +29,7 @@ impl Segmenter {
     }
 
     /// The outline of the person, stretched over the whole frame: 255 is person.
-    pub fn person(&mut self, frame: &Frame) -> TractResult<Vec<u8>> {
+    pub fn person(&mut self, frame: &Frame) -> Result<Vec<u8>> {
         let scale = (frame.width as f32 / WIDTH as f32, frame.height as f32 / HEIGHT as f32);
         let mut input = frame.shrink(WIDTH, HEIGHT, (0.0, 0.0), scale);
         input.iter_mut().for_each(|v| *v /= 255.0);
@@ -39,17 +37,20 @@ impl Segmenter {
         let (blue, rest) = input.split_at_mut(WIDTH * HEIGHT);
         blue.swap_with_slice(&mut rest[WIDTH * HEIGHT..]);
 
-        let input = Tensor::from_shape(&[1, 3, HEIGHT, WIDTH], &input)?;
-        let out = self.model.run(tvec!(input.into()))?;
-        let now = out[0].to_plain_array_view::<f32>()?;
+        let now = self.model.run(&input)?.remove(0);
         if self.last.len() == now.len() {
             // Small changes are flicker and are eased; big ones are movement and go straight in.
-            for (old, new) in self.last.iter_mut().zip(now) {
+            for (old, new) in self.last.iter_mut().zip(&now) {
                 let change = new - *old;
-                *old += change * (0.35 + change.abs()).min(1.0);
+                if change.abs() < 0.004 {
+                    // Easing forever ends in numbers so tiny that processors get slow at them.
+                    *old = *new;
+                } else {
+                    *old += change * (0.35 + change.abs()).min(1.0);
+                }
             }
         } else {
-            self.last = now.iter().copied().collect();
+            self.last = now;
         }
         Ok(self.last.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8).collect())
     }
@@ -81,5 +82,31 @@ mod tests {
         let mask = Segmenter::new().unwrap().person(&frame).unwrap();
         let share = mask.iter().filter(|v| **v > 127).count() as f32 / mask.len() as f32;
         assert!(share < 0.02, "{share} of a wall was taken for a person");
+    }
+
+    #[test]
+    #[ignore = "for looking at, not for checking"]
+    fn time_models() {
+        let frame = demo::frame(1);
+        let mut segmenter = Segmenter::new().unwrap();
+        let mut detector = crate::detect::Detector::new().unwrap();
+        let input = vec![0.4; 3 * WIDTH * HEIGHT];
+        let mut time = |name: &str, job: &mut dyn FnMut()| {
+            let mut times: Vec<f64> = (0..60)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    job();
+                    let took = t.elapsed().as_secs_f64() * 1000.0;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    took
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            println!("{name}: {:.1} ms typical, {:.1} ms slowest 5%", times[30], times[56]);
+        };
+        time("shrink", &mut || drop(frame.shrink(WIDTH, HEIGHT, (0.0, 0.0), (5.0, 5.0))));
+        time("outline engine", &mut || drop(segmenter.model.run(&input).unwrap()));
+        time("outline in all", &mut || drop(segmenter.person(&frame).unwrap()));
+        time("face in all", &mut || drop(detector.track(&frame).unwrap()));
     }
 }

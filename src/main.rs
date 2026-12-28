@@ -6,6 +6,7 @@ mod demo;
 mod detect;
 mod face;
 mod filter;
+mod ml;
 mod segment;
 mod selftest;
 mod vcam;
@@ -25,6 +26,7 @@ fn main() -> eframe::Result {
         }
     }
     let demo = args.iter().any(|a| a == "--demo");
+    let blur = args.iter().any(|a| a == "--blur");
 
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -36,5 +38,5 @@ fn main() -> eframe::Result {
     if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         setup.power_preference = wgpu::PowerPreference::HighPerformance;
     }
-    eframe::run_native("GlowCam", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, demo)))))
+    eframe::run_native("GlowCam", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, demo, blur)))))
 }

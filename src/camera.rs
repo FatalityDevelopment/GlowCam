@@ -34,12 +34,15 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// A smaller copy, averaged so nothing is skipped, as separate B, G and R pictures of 0..255.
+    /// A smaller copy, averaged so nothing flickers, as separate B, G and R pictures of 0..255.
     /// It starts at `from` in the frame, and `scale` frame pixels go into one, across and down.
     /// Anything past the edge of the frame is black.
     pub fn shrink(&self, width: usize, height: usize, from: (f32, f32), scale: (f32, f32)) -> Vec<f32> {
         let (fw, fh) = (self.width as usize, self.height as usize);
         let mut out = vec![0.0; 3 * width * height];
+        // Every other pixel is plenty when many are averaged into one.
+        let every = |scale: f32| if scale >= 4.0 { 2 } else { 1 };
+        let (every_x, every_y) = (every(scale.0), every(scale.1));
         let span = |i: usize, from: f32, scale: f32, limit: usize| {
             let start = (from + i as f32 * scale).floor() as i64;
             let end = ((from + (i + 1) as f32 * scale).floor() as i64).max(start + 1);
@@ -52,17 +55,18 @@ impl Frame {
                 if y0 >= y1 || x0 >= x1 {
                     continue;
                 }
-                let mut sum = [0_u32; 3];
-                for row in y0..y1 {
-                    for px in self.data[(row * fw + x0) * 4..(row * fw + x1) * 4].chunks_exact(4) {
+                let (mut sum, mut count) = ([0_u32; 3], 0_u32);
+                for row in (y0..y1).step_by(every_y) {
+                    let line = &self.data[(row * fw + x0) * 4..(row * fw + x1) * 4];
+                    for px in line.chunks_exact(4).step_by(every_x) {
+                        count += 1;
                         for (total, v) in sum.iter_mut().zip(px) {
                             *total += u32::from(*v);
                         }
                     }
                 }
-                let count = ((y1 - y0) * (x1 - x0)) as f32;
                 for (channel, total) in sum.into_iter().enumerate() {
-                    out[(channel * height + y) * width + x] = total as f32 / count;
+                    out[(channel * height + y) * width + x] = total as f32 / count as f32;
                 }
             }
         }
@@ -95,6 +99,15 @@ pub enum Command {
     Value(&'static str, f64),
     Auto(&'static str, bool),
     Reset,
+}
+
+impl Command {
+    fn sets(&self, control: &str) -> bool {
+        match self {
+            Self::Value(name, _) | Self::Auto(name, _) => *name == control,
+            Self::Reset => true,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -208,14 +221,25 @@ fn run(shared: &Arc<Shared>, inbox: &Receiver<Command>, on_frame: &Arc<dyn Fn() 
 
     let (face_tx, face_rx) = sync_channel(1);
     let face_state = shared.clone();
-    let faces = std::thread::spawn(move || track_faces(&face_state, &face_rx));
+    let faces = std::thread::Builder::new()
+        .name("faces".into())
+        .spawn(move || track_faces(&face_state, &face_rx))
+        .expect("a thread");
 
     let (cut_tx, cut_rx) = sync_channel(1);
     let (cut_state, cut_done) = (shared.clone(), on_frame.clone());
-    let cutter = std::thread::spawn(move || cut_out(&cut_state, &cut_rx, &*cut_done));
+    let cutter = std::thread::Builder::new()
+        .name("outline".into())
+        .spawn(move || cut_out(&cut_state, &cut_rx, &*cut_done))
+        .expect("a thread");
 
+    let exposure_was = shared.controls.lock().unwrap().iter().find(|c| c.name == "Exposure").and_then(|c| c.auto);
     let result = pump(shared, inbox, &**on_frame, &reader, &ready, &device, &face_tx, &cut_tx);
 
+    // Other apps would be left with a dark webcam otherwise.
+    if exposure_was == Some(true) {
+        apply(&device, &shared.controls.lock().unwrap(), &Command::Auto("Exposure", true));
+    }
     drop((face_tx, cut_tx));
     let _ = faces.join();
     let _ = cutter.join();
@@ -239,14 +263,32 @@ fn pump(
     cutter: &SyncSender<Arc<Frame>>,
 ) -> Result<()> {
     let mut last = Instant::now();
+    // In a dim room auto exposure can take this webcam from 30 to 7 fps. Unless the person has
+    // chosen otherwise, that is noticed and Smooth motion is switched on for them.
+    let mut watch_speed = true;
+    let (mut counted, mut since) = (0, Instant::now());
     while !shared.stop.load(Ordering::Relaxed) {
         let mut changed = false;
         for command in inbox.try_iter() {
             changed = true;
+            watch_speed &= !command.sets("Exposure");
             apply(device, &shared.controls.lock().unwrap(), &command);
         }
         if changed {
             *shared.controls.lock().unwrap() = read_controls(device);
+        }
+
+        if watch_speed && since.elapsed() > Duration::from_secs(2) {
+            let fps = f64::from(counted) / since.elapsed().as_secs_f64();
+            (counted, since) = (0, Instant::now());
+            let mut controls = shared.controls.lock().unwrap();
+            let slow = controls.iter().find(|c| c.name == "Exposure" && c.auto == Some(true));
+            if let Some(exposure) = slow.filter(|_| fps < 20.0) {
+                watch_speed = false;
+                let value = SMOOTH_EXPOSURE.clamp(exposure.min, exposure.max);
+                apply(device, &controls, &Command::Value("Exposure", value));
+                *controls = read_controls(device);
+            }
         }
 
         match ready.recv_timeout(Duration::from_millis(100)) {
@@ -273,10 +315,15 @@ fn pump(
         *shared.frame.lock().unwrap() = Some(frame.clone());
         shared.status.lock().unwrap().clear();
         last = Instant::now();
+        counted += 1;
         // The tracker takes the newest frame when it is free; it never holds up the picture.
         let _ = faces.try_send(frame.clone());
         if shared.want_cutout.load(Ordering::Relaxed) {
             let _ = cutter.try_send(frame);
+            // Once outlines are coming, each of those asks for the picture to be drawn instead.
+            if shared.cutout.lock().unwrap().is_some() {
+                continue;
+            }
         } else {
             shared.cutout.lock().unwrap().take();
         }
@@ -357,7 +404,12 @@ fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>) {
         }
     };
     let mut failed = false;
+    let (mut still, mut before) = (false, None::<Sighting>);
     while let Ok(frame) = inbox.recv() {
+        // While the head is still, every other picture is enough.
+        if std::mem::take(&mut still) {
+            continue;
+        }
         let began = Instant::now();
         let found = match tracker.track(&frame) {
             Ok(found) => found,
@@ -377,7 +429,14 @@ fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>) {
         if found.is_some() {
             shared.faces_found.fetch_add(1, Ordering::Relaxed);
         }
-        *shared.sighting.lock().unwrap() = found.map(|f| Sighting::new(&frame, f));
+        let now = found.map(|f| Sighting::new(&frame, f));
+        still = match (before, now) {
+            (Some(a), Some(b)) => (a.face.x - b.face.x).hypot(a.face.y - b.face.y) < b.face.w * 0.03,
+            (None, None) => true,
+            _ => false,
+        };
+        before = now;
+        *shared.sighting.lock().unwrap() = now;
     }
 }
 

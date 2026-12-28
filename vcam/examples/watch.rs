@@ -74,7 +74,9 @@ fn main() -> Result<()> {
         last = bytes;
     }
     let fps = f64::from(frames) / began.elapsed().as_secs_f64();
-    println!("{fps:.1} fps, {frames} pictures, {changes} new, {blanks} blank");
+    let light = last.iter().take((WIDTH * HEIGHT) as usize).map(|v| u64::from(*v)).sum::<u64>();
+    let light = light * 100 / u64::from(WIDTH * HEIGHT) / 255;
+    println!("{fps:.1} fps, {frames} pictures, {changes} new, {blanks} blank, {light}% bright");
     if let Some(path) = args.iter().find(|a| a.ends_with(".ppm")) {
         std::fs::write(path, ppm(&last)).expect("could not save the picture");
     }
