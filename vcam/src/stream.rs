@@ -77,19 +77,13 @@ impl Stream {
             settings.SetGUID(&MF_DEVICESTREAM_STREAM_CATEGORY, &PINNAME_VIDEO_CAPTURE)?;
             settings.SetUINT32(&MF_DEVICESTREAM_STREAM_ID, 0)?;
             settings.SetUINT32(&MF_DEVICESTREAM_FRAMESERVER_SHARED, 1)?;
-            settings.SetUINT32(
-                &MF_DEVICESTREAM_ATTRIBUTE_FRAMESOURCE_TYPES,
-                MFFrameSourceTypes_Color.0 as u32,
-            )?;
+            settings.SetUINT32(&MF_DEVICESTREAM_ATTRIBUTE_FRAMESOURCE_TYPES, MFFrameSourceTypes_Color.0 as u32)?;
             let descriptor = MFCreateStreamDescriptor(0, &[Some(kind.clone())])?;
             descriptor.GetMediaTypeHandler()?.SetCurrentMediaType(&kind)?;
             Ok(Self {
                 descriptor,
                 settings,
-                shared: Arc::new(Shared {
-                    events: AnyThread(MFCreateEventQueue()?),
-                    running: AtomicBool::new(false),
-                }),
+                shared: Arc::new(Shared { events: AnyThread(MFCreateEventQueue()?), running: AtomicBool::new(false) }),
                 source: Mutex::new(None),
                 requests: Mutex::new(None),
                 state: AtomicI32::new(MF_STREAM_STATE_STOPPED.0),
@@ -161,10 +155,10 @@ fn answer(shared: &Shared, inbox: &Receiver<Token>) {
                 link.still_reading();
             }
             let left = due.saturating_duration_since(Instant::now());
-            if left <= EARLY {
-                if let Some(new) = link.as_ref().and_then(|l| l.read(seq, &mut picture)) {
-                    (seq, fresh) = (new, true);
-                }
+            if left <= EARLY
+                && let Some(new) = link.as_ref().and_then(|l| l.read(seq, &mut picture))
+            {
+                (seq, fresh) = (new, true);
             }
             if fresh || left.is_zero() || !shared.running.load(Ordering::Acquire) {
                 break;
@@ -198,7 +192,7 @@ fn sample(picture: &[u8], token: Option<&IUnknown>) -> Result<IMFSample> {
         let flat: IMF2DBuffer = buffer.cast()?;
         let (mut to, mut pitch) = (std::ptr::null_mut(), 0);
         flat.Lock2D(&mut to, &mut pitch)?;
-        for (row, line) in picture.chunks_exact(WIDTH as usize).enumerate() {
+        for (row, line) in picture.as_chunks::<{ WIDTH as usize }>().0.iter().enumerate() {
             std::ptr::copy_nonoverlapping(line.as_ptr(), to.offset(row as isize * pitch as isize), line.len());
         }
         flat.Unlock2D()?;

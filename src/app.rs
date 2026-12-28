@@ -22,12 +22,8 @@ pub struct Start {
     pub hidden: bool,
 }
 
-pub const BUILT_IN: [(&str, Look); 4] = [
-    ("Natural", Look::NATURAL),
-    ("Soft", Look::SOFT),
-    ("Studio", Look::STUDIO),
-    ("Glam", Look::GLAM),
-];
+pub const BUILT_IN: [(&str, Look); 4] =
+    [("Natural", Look::NATURAL), ("Soft", Look::SOFT), ("Studio", Look::STUDIO), ("Glam", Look::GLAM)];
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub enum Tab {
@@ -149,7 +145,7 @@ impl App {
         self.close_camera();
         let (ctx, bell) = (self.ctx.clone(), self.studio.bell());
         let (wanted, kept) = (self.settings.camera.clone(), self.settings.controls.clone());
-        let camera = Camera::open(wanted, kept, move || bell());
+        let camera = Camera::open(wanted, kept, bell);
         self.studio.ask(Ask::Camera(Some(camera.shared.clone())));
         self.camera = Some(camera);
         self.opened = Instant::now();
@@ -215,15 +211,15 @@ impl App {
             self.studio.ask(Ask::Style(self.look));
         }
         self.state = self.studio.board.state.lock().unwrap().clone();
-        if let Some((view, _, number)) = &*self.studio.board.picture.lock().unwrap() {
-            if *number != self.texture {
-                self.texture = *number;
-                let mut renderer = self.render.renderer.write();
-                let (device, smooth) = (&self.render.device, wgpu::FilterMode::Linear);
-                match self.picture {
-                    Some(id) => renderer.update_egui_texture_from_wgpu_texture(device, view, smooth, id),
-                    None => self.picture = Some(renderer.register_native_texture(device, view, smooth)),
-                }
+        if let Some((view, _, number)) = &*self.studio.board.picture.lock().unwrap()
+            && *number != self.texture
+        {
+            self.texture = *number;
+            let mut renderer = self.render.renderer.write();
+            let (device, smooth) = (&self.render.device, wgpu::FilterMode::Linear);
+            match self.picture {
+                Some(id) => renderer.update_egui_texture_from_wgpu_texture(device, view, smooth, id),
+                None => self.picture = Some(renderer.register_native_texture(device, view, smooth)),
             }
         }
         if let Some(due) = self.photo_due {
@@ -417,7 +413,10 @@ impl eframe::App for App {
             } else if self.look.back != Back::Real
                 && self.camera.as_ref().is_some_and(|c| c.shared.cutout_broken.load(Ordering::Relaxed))
             {
-                format!("{:.0} fps, the background filter is not working, so everything is blurred or covered", self.state.fps)
+                format!(
+                    "{:.0} fps, the background filter is not working, so everything is blurred or covered",
+                    self.state.fps
+                )
             } else if self.look.needs().outline
                 && self.camera.as_ref().is_some_and(|c| c.shared.cutout_broken.load(Ordering::Relaxed))
             {
@@ -436,7 +435,8 @@ impl eframe::App for App {
                     ui.add(egui::Image::new((id, size)).corner_radius(8.0));
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        let count = self.photo_due.map(|t| t.saturating_duration_since(Instant::now()).as_secs_f32().ceil());
+                        let count =
+                            self.photo_due.map(|t| t.saturating_duration_since(Instant::now()).as_secs_f32().ceil());
                         if let Some(count) = count.filter(|c| *c > 0.0) {
                             ui.label(RichText::new(format!("Photo in {count:.0}")).strong());
                         }

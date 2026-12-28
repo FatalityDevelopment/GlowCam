@@ -4,8 +4,8 @@
 //! millisecond sooner and costs about twenty times the processor time, which heats up a laptop.
 
 use windows::AI::MachineLearning::{
-    LearningModel, LearningModelBinding, LearningModelDevice, LearningModelDeviceKind,
-    LearningModelSession, LearningModelSessionOptions, TensorFloat,
+    LearningModel, LearningModelBinding, LearningModelDevice, LearningModelDeviceKind, LearningModelSession,
+    LearningModelSessionOptions, TensorFloat,
 };
 use windows::Foundation::Collections::IIterable;
 use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference};

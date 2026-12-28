@@ -183,7 +183,14 @@ impl Look {
 
     /// One of the person's own looks: this one brings its background along.
     pub fn switched(self, preset: Self) -> Self {
-        Self { on: true, mirror: self.mirror, split: self.split, split_at: self.split_at, show_mask: self.show_mask, ..preset }
+        Self {
+            on: true,
+            mirror: self.mirror,
+            split: self.split,
+            split_at: self.split_at,
+            show_mask: self.show_mask,
+            ..preset
+        }
     }
 
     /// Must match `Settings` in filter.wgsl.
@@ -213,7 +220,9 @@ impl Look {
         let [cheek, other_cheek] = mesh::CHEEKS.map(at);
         let (lip, blush, eye) = (self.lip_colour, self.blush_colour, self.iris_colour);
         let presence = if face.is_some() { presence } else { 0.0 };
-        [
+        // Four to a line, as the shader reads them.
+        #[rustfmt::skip]
+        let settings = [
             f[0], f[1], f[2], f[3],
             skin[0], skin[1], presence, self.texture,
             self.smoothing * k, self.light * k, self.warmth * k, self.contrast * k,
@@ -239,7 +248,8 @@ impl Look {
             (ear[0] + other_ear[0]) / 2.0, (ear[1] + other_ear[1]) / 2.0,
             (pixels(mesh::SIDES[0], mesh::SIDES[1]) / 2.0).max(1.0), pixels(mesh::TOP, mesh::CHIN).max(1.0),
             ((iris[0] + iris[1]) / 2.0).max(1.0), 0.0, 0.0, 0.0,
-        ]
+        ];
+        settings
     }
 }
 
@@ -425,14 +435,7 @@ impl Filter {
         self.groups = None;
     }
 
-    pub fn render(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        look: &Look,
-        scene: &Scene,
-        send: bool,
-    ) {
+    pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, look: &Look, scene: &Scene, send: bool) {
         let Some(p) = &mut self.pictures else { return };
         let has_before = std::mem::replace(&mut p.has_before, true);
         let p = &*p;
@@ -457,8 +460,15 @@ impl Filter {
             drawing.draw(0..(SHAPES / 5) as u32, 0..1);
         }
         let targets = [
-            &p.calm_view, &p.lit_view, &p.half[0], &p.half[1], &p.wide[0], &p.wide[1], &p.blurred[0],
-            &p.blurred[1], &p.result_view,
+            &p.calm_view,
+            &p.lit_view,
+            &p.half[0],
+            &p.half[1],
+            &p.wide[0],
+            &p.wide[1],
+            &p.blurred[0],
+            &p.blurred[1],
+            &p.result_view,
         ];
         let mut jobs: Vec<_> = (0..=FINISH).map(|i| (i, &groups[i], targets[i])).collect();
         if send {
@@ -479,11 +489,7 @@ impl Filter {
         }
         encoder.copy_texture_to_texture(p.calm.as_image_copy(), p.before.as_image_copy(), p.calm.size());
         if send {
-            let layout = wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(SENT.0),
-                rows_per_image: None,
-            };
+            let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SENT.0), rows_per_image: None };
             let to = wgpu::TexelCopyBufferInfo { buffer: &self.staging, layout };
             encoder.copy_texture_to_buffer(p.nv12.as_image_copy(), to, p.nv12.size());
         }
@@ -493,10 +499,10 @@ impl Filter {
     /// Waits for the picture asked for with `send`, then hands it over.
     pub fn sent(&self, device: &wgpu::Device, with: impl FnOnce(&[u8])) {
         self.staging.map_async(wgpu::MapMode::Read, .., |_| {});
-        if device.poll(wgpu::PollType::wait_indefinitely()).is_ok() {
-            if let Ok(bytes) = self.staging.get_mapped_range(..) {
-                with(&bytes);
-            }
+        if device.poll(wgpu::PollType::wait_indefinitely()).is_ok()
+            && let Ok(bytes) = self.staging.get_mapped_range(..)
+        {
+            with(&bytes);
         }
         self.staging.unmap();
     }
@@ -538,10 +544,7 @@ fn begin<'a>(encoder: &'a mut wgpu::CommandEncoder, view: &wgpu::TextureView) ->
             view,
             depth_slice: None,
             resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                store: wgpu::StoreOp::Store,
-            },
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
         })],
         ..Default::default()
     })
@@ -648,11 +651,8 @@ fn texture(
 
 fn write(queue: &wgpu::Queue, to: &wgpu::Texture, bytes: &[u8]) {
     let pixel = to.format().block_copy_size(None).expect("a plain colour format");
-    let layout = wgpu::TexelCopyBufferLayout {
-        offset: 0,
-        bytes_per_row: Some(to.width() * pixel),
-        rows_per_image: None,
-    };
+    let layout =
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(to.width() * pixel), rows_per_image: None };
     queue.write_texture(to.as_image_copy(), bytes, layout, to.size());
 }
 
@@ -703,8 +703,7 @@ fn make_groups(
     backdrop: &wgpu::Texture,
 ) -> [wgpu::BindGroup; 11] {
     let (raw, source) = (&p.source_view, &p.lit_view);
-    let (person, backdrop) =
-        (person.create_view(&Default::default()), backdrop.create_view(&Default::default()));
+    let (person, backdrop) = (person.create_view(&Default::default()), backdrop.create_view(&Default::default()));
     // A pass may not read what it draws into, so each one gets the source where it needs nothing.
     let group_full = |uniform: &wgpu::Buffer, src, soft, wide, blurred, before, paint| {
         let views = [src, soft, wide, &person, blurred, &backdrop, before, paint];
@@ -719,9 +718,7 @@ fn make_groups(
         device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries })
     };
     let group = |src, soft, wide, blurred| group_full(uniform, src, soft, wide, blurred, raw, raw);
-    let finish = |uniform| {
-        group_full(uniform, source, &p.half[1], &p.wide[1], &p.blurred[1], raw, &p.paint_view)
-    };
+    let finish = |uniform| group_full(uniform, source, &p.half[1], &p.wide[1], &p.blurred[1], raw, &p.paint_view);
     [
         group_full(uniform, raw, raw, raw, raw, &p.before_view, raw),
         group(&p.calm_view, raw, raw, raw),
@@ -783,7 +780,7 @@ mod tests {
     /// As BGRA, so it compares directly with the input.
     fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, filter: &Filter) -> Vec<u8> {
         let mut out = read(device, queue, &filter.pictures.as_ref().unwrap().result);
-        out.chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
+        out.as_chunks_mut::<4>().0.iter_mut().for_each(|px| px.swap(0, 2));
         out
     }
 
@@ -827,8 +824,7 @@ mod tests {
     fn smooths_skin_but_not_background_or_edges() {
         let (frame, out) = draw(&only_smoothing(), Some(demo::sighting()));
         let w = frame.width;
-        let (before, after) =
-            (roughness(&frame.data, w, demo::CHEEK), roughness(&out, w, demo::CHEEK));
+        let (before, after) = (roughness(&frame.data, w, demo::CHEEK), roughness(&out, w, demo::CHEEK));
         assert!(after < before * 0.5, "cheek {before} -> {after}");
 
         let (before, after) = (roughness(&frame.data, w, demo::WALL), roughness(&out, w, demo::WALL));
@@ -1140,7 +1136,15 @@ mod tests {
     #[test]
     fn the_room_stays_hidden_until_the_person_is_found() {
         for on in [true, false] {
-            let look = Look { on, back: Back::Colour, back_colour: [1.0, 0.0, 0.0], glow: 0.0, warmth: 0.0, contrast: 0.0, ..Look::NATURAL };
+            let look = Look {
+                on,
+                back: Back::Colour,
+                back_colour: [1.0, 0.0, 0.0],
+                glow: 0.0,
+                warmth: 0.0,
+                contrast: 0.0,
+                ..Look::NATURAL
+            };
             for got in sent_at(&look, None, &[(100, 100), (640, 400), (1180, 700)]) {
                 assert!(got[0].abs_diff(63) <= 2 && got[2].abs_diff(240) <= 2, "something shows: {got:?}");
             }
@@ -1178,7 +1182,7 @@ mod tests {
         std::fs::create_dir_all("target/looks").unwrap();
         for (name, look) in looks {
             let (frame, mut out) = draw(&look, Some(demo::mapped()));
-            out.chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
+            out.as_chunks_mut::<4>().0.iter_mut().for_each(|px| px.swap(0, 2));
             image::save_buffer(
                 format!("target/looks/{name}.png"),
                 &out,
@@ -1227,7 +1231,7 @@ mod tests {
         let photo = photo.resize_to_fill(1280, 720, image::imageops::FilterType::CatmullRom).into_rgba8();
         let frame = || {
             let mut data = photo.as_raw().clone();
-            data.chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
+            data.as_chunks_mut::<4>().0.iter_mut().for_each(|px| px.swap(0, 2));
             Frame { width: 1280, height: 720, data, seq: 1, time: 0 }
         };
         let found = crate::detect::Detector::new().unwrap().track(&frame()).unwrap().expect("a face");
@@ -1264,7 +1268,7 @@ mod tests {
             ("colour", Look { back: Back::Colour, ..base }),
         ] {
             let (_, mut out) = draw_on(frame(), &person, &look, face);
-            out.chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
+            out.as_chunks_mut::<4>().0.iter_mut().for_each(|px| px.swap(0, 2));
             let to = format!("target/looks/photo-{name}.png");
             image::save_buffer(to, &out, 1280, 720, image::ExtendedColorType::Rgba8).unwrap();
         }

@@ -19,6 +19,7 @@ unsafe impl Send for Activate {}
 unsafe impl Sync for Activate {}
 
 impl Activate {
+    #[allow(clippy::new_ret_no_self)]
     pub fn new() -> Result<IMFActivate> {
         let mut settings = None;
         unsafe { MFCreateAttributes(&mut settings, 4)? };

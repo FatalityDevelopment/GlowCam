@@ -12,8 +12,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Media::MediaFoundation::{
     IMFVirtualCamera, MF_VERSION, MFCreateVirtualCamera, MFSTARTUP_FULL, MFShutdown, MFStartup,
-    MFVirtualCameraAccess_CurrentUser, MFVirtualCameraLifetime_Session,
-    MFVirtualCameraType_SoftwareCameraSource,
+    MFVirtualCameraAccess_CurrentUser, MFVirtualCameraLifetime_Session, MFVirtualCameraType_SoftwareCameraSource,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::Win32::System::Registry::{
@@ -21,8 +20,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::Shell::{
-    FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
-    SHGetKnownFolderPath, ShellExecuteExW,
+    FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SHGetKnownFolderPath,
+    ShellExecuteExW,
 };
 use windows::core::{GUID, HSTRING, PCWSTR, w};
 
@@ -237,13 +236,7 @@ pub struct VirtualCamera {
 
 impl VirtualCamera {
     pub fn new() -> Self {
-        Self {
-            setup: setup(),
-            problem: Arc::default(),
-            running: Vec::new(),
-            admin: None,
-            viewer: Viewer::default(),
-        }
+        Self { setup: setup(), problem: Arc::default(), running: Vec::new(), admin: None, viewer: Viewer::default() }
     }
 
     pub fn count(&self) -> usize {

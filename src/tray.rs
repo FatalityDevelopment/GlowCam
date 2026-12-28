@@ -28,16 +28,22 @@ pub enum Wish {
 }
 
 const DIGITS: [Code; 9] = [
-    Code::Digit1, Code::Digit2, Code::Digit3, Code::Digit4, Code::Digit5, Code::Digit6, Code::Digit7,
-    Code::Digit8, Code::Digit9,
+    Code::Digit1,
+    Code::Digit2,
+    Code::Digit3,
+    Code::Digit4,
+    Code::Digit5,
+    Code::Digit6,
+    Code::Digit7,
+    Code::Digit8,
+    Code::Digit9,
 ];
 
 fn keys() -> Vec<(HotKey, Wish)> {
     let with = Some(Modifiers::CONTROL | Modifiers::ALT);
     let digits = DIGITS.iter().enumerate().map(|(i, code)| (HotKey::new(with, *code), Wish::Preset(i)));
-    let letters = [
-        (Code::KeyF, Wish::Filters), (Code::KeyB, Wish::Blur), (Code::KeyP, Wish::Photo), (Code::KeyR, Wish::Record),
-    ];
+    let letters =
+        [(Code::KeyF, Wish::Filters), (Code::KeyB, Wish::Blur), (Code::KeyP, Wish::Photo), (Code::KeyR, Wish::Record)];
     let letters = letters.map(|(code, wish)| (HotKey::new(with, code), wish));
     letters.into_iter().chain(digits).collect()
 }
@@ -201,7 +207,7 @@ fn icon(recording: bool) -> Icon {
     let mut rgba = picture(32);
     if recording {
         // A red dot in the corner, large enough to see at the size Windows draws it.
-        for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+        for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let far = ((i % 32) as f32 - 22.0).hypot((i / 32) as f32 - 22.0);
             if far < 9.5 {
                 px.copy_from_slice(if far < 7.5 { &[235, 30, 40, 255] } else { &[255, 255, 255, 255] });

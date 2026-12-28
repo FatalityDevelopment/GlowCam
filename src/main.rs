@@ -35,11 +35,8 @@ fn main() -> eframe::Result {
         }
     }
     let demo = args.iter().any(|a| a == "--demo");
-    let start = app::Start {
-        demo,
-        blur: args.iter().any(|a| a == "--blur"),
-        hidden: args.iter().any(|a| a == "--hidden"),
-    };
+    let start =
+        app::Start { demo, blur: args.iter().any(|a| a == "--blur"), hidden: args.iter().any(|a| a == "--hidden") };
     if !demo && !tray::is_only_one(!start.hidden) {
         return Ok(());
     }

@@ -59,7 +59,7 @@ fn an_app_can_open_it_and_gets_glowcams_pictures() {
         assert!(took > Duration::from_millis(800) && took < Duration::from_millis(1500), "{took:?}");
 
         std::thread::sleep(Duration::from_millis(1600));
-        let late = (0..5).map(|_| next(&reader)).last().unwrap();
+        let late = (0..5).map(|_| next(&reader)).next_back().unwrap();
         assert!(late[..100].iter().all(|v| *v == 40), "a stopped GlowCam must not leave a frozen picture");
 
         source.Shutdown().unwrap();

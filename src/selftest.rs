@@ -74,7 +74,7 @@ fn report(quick: bool) -> String {
     if let Some(cutout) = cutout {
         let mask = &cutout.mask.2;
         let person = mask.iter().filter(|v| **v > 127).count() * 100 / mask.len().max(1);
-        let light: u64 = cutout.frame.data.chunks_exact(4).map(|px| u64::from(px[1])).sum();
+        let light: u64 = cutout.frame.data.as_chunks::<4>().0.iter().map(|px| u64::from(px[1])).sum();
         let light = light * 4 * 100 / 255 / cutout.frame.data.len().max(1) as u64;
         let _ = writeln!(out, "in view       person fills {person}%, picture is {light}% bright");
     }

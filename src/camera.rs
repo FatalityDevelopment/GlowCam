@@ -23,7 +23,9 @@ use windows::Media::Capture::Frames::{
 use windows::Media::Capture::{
     MediaCapture, MediaCaptureInitializationSettings, MediaCaptureMemoryPreference, StreamingCaptureMode,
 };
-use windows::Media::Devices::{MediaDeviceControl, VideoDeviceController, VideoDeviceControllerGetDevicePropertyStatus};
+use windows::Media::Devices::{
+    MediaDeviceControl, VideoDeviceController, VideoDeviceControllerGetDevicePropertyStatus,
+};
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
 use windows::Win32::System::WinRT::IMemoryBufferByteAccess;
 use windows::core::{Array, HSTRING, Interface, Result};
@@ -65,7 +67,7 @@ impl Frame {
                 let (mut sum, mut count) = ([0_u32; 3], 0_u32);
                 for row in (y0..y1).step_by(every_y) {
                     let line = &self.data[(row * fw + x0) * 4..(row * fw + x1) * 4];
-                    for px in line.chunks_exact(4).step_by(every_x) {
+                    for px in line.as_chunks::<4>().0.iter().step_by(every_x) {
                         count += 1;
                         for (total, v) in sum.iter_mut().zip(px) {
                             *total += u32::from(*v);
@@ -220,7 +222,11 @@ impl Shared {
         }
         // Where several wait, they are drawn one by one, unless it is falling behind.
         let frame = recent.iter().find(|f| f.seq > last && f.seq + spare >= limit && f.seq <= limit)?.clone();
-        let seen = if needs.exact || needs.background { at(&sightings, frame.seq) } else { sightings.back().and_then(|s| s.1) };
+        let seen = if needs.exact || needs.background {
+            at(&sightings, frame.seq)
+        } else {
+            sightings.back().and_then(|s| s.1)
+        };
         let mask = if needs.background {
             outline_at(&cutouts, frame.seq)
         } else {
@@ -343,8 +349,7 @@ fn run(
     }))?;
     let started = reader.StartAsync()?.join()?;
     if started != MediaFrameReaderStartStatus::Success {
-        *shared.status.lock().unwrap() =
-            "The camera would not start. Another app may be using it.".into();
+        *shared.status.lock().unwrap() = "The camera would not start. Another app may be using it.".into();
         on_frame();
         return Ok(());
     }
@@ -385,7 +390,8 @@ fn run(
     *shared.controls.lock().unwrap() = read_controls(&device);
     let watch_speed = !kept.is_some_and(|k| k.contains_key("Exposure"))
         && !shared.controls.lock().unwrap().iter().any(|c| c.name == SMOOTH);
-    let result = pump(shared, inbox, &**on_frame, &reader, &ready, &device, &face_tx, &cut_tx, watch_speed, &mut borrowed);
+    let result =
+        pump(shared, inbox, &**on_frame, &reader, &ready, &device, &face_tx, &cut_tx, watch_speed, &mut borrowed);
 
     // Other apps would be left with a dark webcam otherwise.
     if auto_exposure {
@@ -407,7 +413,7 @@ fn run(
 
 /// How far the light parts of a picture are from the dark ones, 0 to 255.
 pub fn contrast(frame: &Frame) -> f32 {
-    let mut light: Vec<u8> = frame.data.chunks_exact(4).step_by(89).map(|px| px[1]).collect();
+    let mut light: Vec<u8> = frame.data.as_chunks::<4>().0.iter().step_by(89).map(|px| px[1]).collect();
     light.sort_unstable();
     let at = |percent: usize| light.get(light.len() * percent / 100).map_or(0.0, |v| f32::from(*v));
     at(98) - at(10)
@@ -419,10 +425,15 @@ enum Step {
     Off,
     Watching,
     /// A shorter exposure is on, but its pictures are not shown yet.
-    Trying { value: f64, since: Instant },
+    Trying {
+        value: f64,
+        since: Instant,
+    },
     Chosen,
     /// It was too dark, and automatic is on its way back.
-    Returning { since: Instant },
+    Returning {
+        since: Instant,
+    },
 }
 
 /// In a dim room automatic exposure can take a webcam from 30 to 7 fps, so a shorter one is tried. In
@@ -550,7 +561,8 @@ fn pump(
         last = Instant::now();
         let find = |name| shared.controls.lock().unwrap().iter().find(|c| c.name == name).cloned();
         let exposure = find("Exposure");
-        let fast = find(SMOOTH).is_some_and(|c| c.value > 0.5) || exposure.as_ref().is_some_and(|e| e.auto == Some(false));
+        let fast =
+            find(SMOOTH).is_some_and(|c| c.value > 0.5) || exposure.as_ref().is_some_and(|e| e.auto == Some(false));
         if let Some(exposure) = exposure {
             let (command, show) = smoother.see(last, &exposure, || contrast(&frame));
             if let Some(command) = command {
@@ -1035,11 +1047,11 @@ mod tests {
                 }
                 let Some(Ready { frame, seen, .. }) = shared.newest(needs, last) else { continue };
                 last = frame.seq;
-                if next > 15 {
-                    if let Some(map) = seen.and_then(|s| s.map) {
-                        // The bridge of the nose, which is in the middle of the drawn face.
-                        off.push((map[168][0] * 1280.0 - 640.0 - push(frame.seq) as f32).abs());
-                    }
+                if next > 15
+                    && let Some(map) = seen.and_then(|s| s.map)
+                {
+                    // The bridge of the nose, which is in the middle of the drawn face.
+                    off.push((map[168][0] * 1280.0 - 640.0 - push(frame.seq) as f32).abs());
                 }
             }
             drop((faces, cutter));

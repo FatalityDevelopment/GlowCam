@@ -15,7 +15,7 @@ struct Levels([f32; 3]);
 
 impl Levels {
     fn of(frame: &Frame) -> Self {
-        let mut light: Vec<u8> = frame.data.chunks_exact(4).step_by(89).map(|px| px[1]).collect();
+        let mut light: Vec<u8> = frame.data.as_chunks::<4>().0.iter().step_by(89).map(|px| px[1]).collect();
         light.sort_unstable();
         Self([2, 50, 98].map(|percent| light.get(light.len() * percent / 100).map_or(0.0, |v| f32::from(*v))))
     }
@@ -73,7 +73,7 @@ impl Lift {
         if curve.iter().enumerate().all(|(i, v)| i == usize::from(*v)) {
             return;
         }
-        for px in frame.data.chunks_exact_mut(4) {
+        for px in frame.data.as_chunks_mut::<4>().0 {
             for v in &mut px[..3] {
                 *v = curve[usize::from(*v)];
             }

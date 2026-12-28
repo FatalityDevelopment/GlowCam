@@ -42,10 +42,8 @@ pub fn usual_folder() -> PathBuf {
 /// A name with the date and time that is not taken yet.
 pub fn new_file(folder: &Path, end: &str) -> PathBuf {
     let t = unsafe { GetLocalTime() };
-    let name = format!(
-        "GlowCam {}-{:02}-{:02} {:02}.{:02}.{:02}",
-        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
-    );
+    let name =
+        format!("GlowCam {}-{:02}-{:02} {:02}.{:02}.{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
     unused(folder, &name, end)
 }
 
@@ -65,7 +63,7 @@ fn free_space(folder: &Path) -> u64 {
 pub fn save_photo(path: &Path, (w, h): (u32, u32), rgba: &[u8]) -> std::result::Result<(), String> {
     let save = || -> std::result::Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
-        let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|px| [px[0], px[1], px[2]]).collect();
+        let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|px| [px[0], px[1], px[2]]).collect();
         let file = std::io::BufWriter::new(std::fs::File::create(path)?);
         let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(file, 95);
         Ok(image::ImageEncoder::write_image(encoder, &rgb, w, h, image::ExtendedColorType::Rgb8)?)
@@ -242,11 +240,7 @@ fn save(path: &Path, has_sound: bool, inbox: &Receiver<Piece>, progress: &Progre
 /// filling them would click.
 fn fit(have: i64, at: i64, length: i64) -> (i64, i64) {
     let gap = at - have;
-    if have > 0 && gap.abs() < i64::from(RATE) / 25 {
-        (0, 0)
-    } else {
-        (gap.max(0), (-gap).clamp(0, length))
-    }
+    if have > 0 && gap.abs() < i64::from(RATE) / 25 { (0, 0) } else { (gap.max(0), (-gap).clamp(0, length)) }
 }
 
 /// How many pictures to add to a file that has `shown`, for one taken at `at`. Up to a beat early
@@ -476,7 +470,9 @@ mod tests {
             loop {
                 let (mut index, mut flags, mut time, mut sample) = (0, 0, 0, None);
                 let any = MF_SOURCE_READER_ANY_STREAM.0 as u32;
-                reader.ReadSample(any, 0, Some(&mut index), Some(&mut flags), Some(&mut time), Some(&mut sample)).unwrap();
+                reader
+                    .ReadSample(any, 0, Some(&mut index), Some(&mut flags), Some(&mut time), Some(&mut sample))
+                    .unwrap();
                 if let Some(sample) = sample {
                     let end = (time + sample.GetSampleDuration().unwrap_or(0)) as f64 / SECOND as f64;
                     let kind = reader.GetCurrentMediaType(index).unwrap().GetGUID(&MF_MT_MAJOR_TYPE).unwrap();

@@ -23,9 +23,7 @@ pub struct Found {
 impl Found {
     /// The face map knows all of this more exactly than the detector.
     pub fn from_map(map: &Map) -> Self {
-        let middle = |of: &[usize]| {
-            [0, 1].map(|k| of.iter().map(|i| map[*i][k]).sum::<f32>() / of.len() as f32)
-        };
+        let middle = |of: &[usize]| [0, 1].map(|k| of.iter().map(|i| map[*i][k]).sum::<f32>() / of.len() as f32);
         let edge = |k: usize, pick: fn(f32, f32) -> f32| map[..468].iter().map(|p| p[k]).reduce(pick).unwrap();
         let (x, y) = (edge(0, f32::min), edge(1, f32::min));
         Self {
@@ -44,10 +42,7 @@ impl Found {
 
     pub fn moved(self, x: f32, y: f32) -> Self {
         let f = self.face;
-        Self {
-            face: FaceBox { x: f.x + x, y: f.y + y, ..f },
-            points: self.points.map(|p| [p[0] + x, p[1] + y]),
-        }
+        Self { face: FaceBox { x: f.x + x, y: f.y + y, ..f }, points: self.points.map(|p| [p[0] + x, p[1] + y]) }
     }
 }
 

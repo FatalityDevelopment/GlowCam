@@ -23,7 +23,8 @@ impl App {
             });
         });
         ui.horizontal(|ui| {
-            for (tab, name) in [(Tab::Look, "Look"), (Tab::Record, "Photo and video"), (Tab::Camera, "Camera and apps")] {
+            for (tab, name) in [(Tab::Look, "Look"), (Tab::Record, "Photo and video"), (Tab::Camera, "Camera and apps")]
+            {
                 if ui.selectable_label(self.tab == tab, name).clicked() && self.tab != tab {
                     self.tab = tab;
                     if tab == Tab::Record {
@@ -133,9 +134,13 @@ impl App {
                 if !trouble.is_empty() {
                     ui.colored_label(RED, trouble.as_str());
                 }
-                let silent = recording.length.load(Ordering::Relaxed) > 4000 && !recording.heard.load(Ordering::Relaxed);
+                let silent =
+                    recording.length.load(Ordering::Relaxed) > 4000 && !recording.heard.load(Ordering::Relaxed);
                 if silent && trouble.is_empty() && self.settings.mic != Mic::Off {
-                    ui.colored_label(RED, "The microphone is silent. Look for a mute key on your keyboard, or pick another one.");
+                    ui.colored_label(
+                        RED,
+                        "The microphone is silent. Look for a mute key on your keyboard, or pick another one.",
+                    );
                 }
             }
             if let Some(end) = &*recording.end.lock().unwrap() {
@@ -167,8 +172,10 @@ impl App {
                 ui.selectable_value(mic, Mic::Off, "No sound");
             });
         });
-        ui.weak("Keeps recording when you lock Windows, close this window or the screen turns off. \
-                 The PC stays awake meanwhile, but closing a laptop's lid can still put it to sleep.");
+        ui.weak(
+            "Keeps recording when you lock Windows, close this window or the screen turns off. \
+                 The PC stays awake meanwhile, but closing a laptop's lid can still put it to sleep.",
+        );
 
         section(ui, "Saved in");
         ui.add(egui::Label::new(self.folder().display().to_string()).truncate());
@@ -177,10 +184,10 @@ impl App {
                 let _ = std::fs::create_dir_all(self.folder());
                 let _ = std::process::Command::new("explorer").arg(self.folder()).spawn();
             }
-            if ui.button("Change").clicked() {
-                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                    self.settings.folder = Some(folder);
-                }
+            if ui.button("Change").clicked()
+                && let Some(folder) = rfd::FileDialog::new().pick_folder()
+            {
+                self.settings.folder = Some(folder);
             }
             if self.settings.folder.is_some() && ui.button("Usual place").clicked() {
                 self.settings.folder = None;
@@ -228,7 +235,8 @@ impl App {
             let mut open = true;
             ui.horizontal(|ui| {
                 let hint = "Name, such as Work";
-                let field = ui.add(egui::TextEdit::singleline(&mut name).hint_text(hint).desired_width(150.0).char_limit(24));
+                let field =
+                    ui.add(egui::TextEdit::singleline(&mut name).hint_text(hint).desired_width(150.0).char_limit(24));
                 let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if name.is_empty() && !field.has_focus() && !field.lost_focus() {
                     field.request_focus();
@@ -242,7 +250,7 @@ impl App {
                 }
                 open &= !ui.button("Cancel").clicked();
             });
-            self.naming = Some(name).filter(|_| open);
+            self.naming = open.then_some(name);
         }
         if let Some(m) = self.deleting {
             let Some(name) = self.settings.presets.get(m).map(|p| p.name.clone()) else {
@@ -296,12 +304,11 @@ impl App {
         if !self.backdrop_problem.is_empty() {
             ui.colored_label(RED, &self.backdrop_problem);
         }
-        if choose {
-            if let Some(path) = rfd::FileDialog::new().add_filter("Pictures", &["jpg", "jpeg", "png"]).pick_file() {
-                if self.load_backdrop(&path) {
-                    self.look.back = Back::Picture;
-                }
-            }
+        if choose
+            && let Some(path) = rfd::FileDialog::new().add_filter("Pictures", &["jpg", "jpeg", "png"]).pick_file()
+            && self.load_backdrop(&path)
+        {
+            self.look.back = Back::Picture;
         }
     }
 
@@ -433,7 +440,11 @@ impl App {
 /// Hours, minutes and seconds.
 pub fn clock(recording: &Progress) -> String {
     let s = recording.length.load(Ordering::Relaxed) / 1000;
-    if s < 3600 { format!("{:02}:{:02}", s / 60, s % 60) } else { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) }
+    if s < 3600 {
+        format!("{:02}:{:02}", s / 60, s % 60)
+    } else {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    }
 }
 
 fn saved(ui: &mut egui::Ui, path: &Path) {
@@ -479,7 +490,8 @@ fn swatch(ui: &mut egui::Ui, colour: &mut [f32; 3]) {
 fn smooth_motion(ui: &mut egui::Ui, controls: &[Control], frame: Option<&Frame>, told: &mut Option<Command>) {
     if let Some(smooth) = controls.iter().find(|c| c.name == SMOOTH) {
         let mut on = smooth.value > 0.5;
-        let hint = "Keeps the video at full speed in a dark room. Without it the picture is cleaner there, but it stutters.";
+        let hint =
+            "Keeps the video at full speed in a dark room. Without it the picture is cleaner there, but it stutters.";
         if ui.checkbox(&mut on, SMOOTH).on_hover_text(hint).changed() {
             *told = Some(Command::Value(SMOOTH, f64::from(u8::from(on))));
         }
@@ -513,10 +525,10 @@ fn camera_control(ui: &mut egui::Ui, camera: &Camera, control: &Control, told: &
             }
             *told = Some(Command::Value(control.name, value));
         }
-        if let Some(mut auto) = control.auto {
-            if ui.checkbox(&mut auto, "Auto").changed() {
-                *told = Some(Command::Auto(control.name, auto));
-            }
+        if let Some(mut auto) = control.auto
+            && ui.checkbox(&mut auto, "Auto").changed()
+        {
+            *told = Some(Command::Auto(control.name, auto));
         }
     });
 }

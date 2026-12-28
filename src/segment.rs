@@ -183,7 +183,7 @@ mod tests {
         let mut segmenter = Segmenter::new().unwrap();
         let mut detector = crate::detect::Detector::new().unwrap();
         let input = vec![0.4; 3 * WIDTH * HEIGHT];
-        let mut time = |name: &str, job: &mut dyn FnMut()| {
+        let time = |name: &str, job: &mut dyn FnMut()| {
             let mut times: Vec<f64> = (0..60)
                 .map(|_| {
                     let t = std::time::Instant::now();
