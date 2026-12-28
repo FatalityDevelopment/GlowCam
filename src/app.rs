@@ -2,7 +2,9 @@
 
 use crate::camera::{Camera, Command};
 use crate::filter::{Back, Look};
+use crate::mcp;
 use crate::record;
+use crate::remote::Call;
 use crate::settings::{self, Kept, Preset, Settings};
 use crate::studio::{Ask, State, Studio};
 use crate::tray::{self, Tray, Wish};
@@ -11,19 +13,38 @@ use eframe::egui::{self, Color32, RichText};
 use eframe::{egui_wgpu, wgpu};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 /// How GlowCam was started.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct Start {
+    /// A drawn face that keeps still.
     pub demo: bool,
+    /// A picture file in place of the webcam.
+    pub picture: Option<PathBuf>,
     pub blur: bool,
     /// Straight to the icon beside the clock.
     pub hidden: bool,
 }
 
+impl Start {
+    pub fn is_trial(&self) -> bool {
+        self.demo || self.picture.is_some()
+    }
+}
+
 pub const BUILT_IN: [(&str, Look); 4] =
     [("Natural", Look::NATURAL), ("Soft", Look::SOFT), ("Studio", Look::STUDIO), ("Glam", Look::GLAM)];
+
+/// How long the name of a look may be.
+pub const LONGEST_NAME: usize = 24;
+
+/// Whether the person's own look may have this name.
+pub fn can_be_called(name: &str) -> bool {
+    let taken = BUILT_IN.iter().any(|(built_in, _)| built_in.eq_ignore_ascii_case(name));
+    !name.trim().is_empty() && name.chars().count() <= LONGEST_NAME && !taken
+}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub enum Tab {
@@ -34,7 +55,7 @@ pub enum Tab {
 }
 
 pub struct App {
-    ctx: egui::Context,
+    pub ctx: egui::Context,
     render: egui_wgpu::RenderState,
     studio: Studio,
     picture: Option<egui::TextureId>,
@@ -75,14 +96,18 @@ pub struct App {
     hidden: bool,
     starts: Start,
     needed: Instant,
+    /// What AI agents ask for.
+    pub calls: Option<Receiver<Call>>,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Start) -> Self {
         let render = cc.wgpu_render_state.clone().expect("the wgpu renderer is always on");
-        // The demo is for trying things, so it neither reads nor changes what is remembered.
-        let file = if start.demo { None } else { settings::file() };
-        let settings = file.as_deref().map(Settings::load).unwrap_or_default();
+        // For trying things, so it neither reads nor changes what is remembered.
+        let file = if start.is_trial() { None } else { settings::file() };
+        let mut settings = file.as_deref().map(Settings::load).unwrap_or_default();
+        // Other apps only get a demo when someone asks for it.
+        settings.virtual_camera &= !start.is_trial();
         let mut look = settings.look;
         if start.blur {
             look.back = Back::Blur;
@@ -118,12 +143,14 @@ impl App {
             hidden: start.hidden,
             starts: start,
             needed: Instant::now(),
+            calls: None,
         };
+        app.listen();
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         if let Some(path) = app.settings.backdrop.clone() {
             app.load_backdrop(&path);
         }
-        if !start.demo {
+        if !app.is_trial() {
             if app.virtual_camera.setup == Setup::Ready {
                 app.virtual_camera.switch(app.copies());
             }
@@ -140,12 +167,24 @@ impl App {
         self.starts.demo
     }
 
+    /// Whether this is a demo or a picture, so nothing is remembered and the webcam stays off.
+    pub fn is_trial(&self) -> bool {
+        self.starts.is_trial()
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
+    }
+
     /// Starts the chosen camera, closing the one in use first.
     pub fn open_camera(&mut self) {
         self.close_camera();
         let (ctx, bell) = (self.ctx.clone(), self.studio.bell());
         let (wanted, kept) = (self.settings.camera.clone(), self.settings.controls.clone());
-        let camera = Camera::open(wanted, kept, bell);
+        let camera = match self.starts.picture.clone() {
+            Some(path) => Camera::picture(path, wanted.as_deref(), bell),
+            None => Camera::open(wanted, kept, bell),
+        };
         self.studio.ask(Ask::Camera(Some(camera.shared.clone())));
         self.camera = Some(camera);
         self.opened = Instant::now();
@@ -199,6 +238,14 @@ impl App {
                 }
             }
             Command::Reset => kept.clear(),
+        }
+        // Shown straight away; the camera thread reads back what the camera accepted.
+        for c in camera.shared.controls.lock().unwrap().iter_mut() {
+            match command {
+                Command::Value(name, value) if c.name == name => (c.value, c.auto) = (value, c.auto.map(|_| false)),
+                Command::Auto(name, on) if c.name == name => c.auto = c.auto.map(|_| on),
+                _ => {}
+            }
         }
         let _ = camera.commands.send(command);
     }
@@ -272,6 +319,15 @@ impl App {
         }
     }
 
+    /// Whether the picture has this look now, untouched.
+    pub fn wears(&self, index: usize) -> bool {
+        let look = match index.checked_sub(BUILT_IN.len()) {
+            Some(own) => self.look.switched(self.settings.presets[own].look),
+            None => self.look.restyled(BUILT_IN[index].1),
+        };
+        self.look == look
+    }
+
     pub fn keep_preset(&mut self, name: String) {
         let backdrop = self.settings.backdrop.clone().filter(|_| self.look.back == Back::Picture);
         self.settings.keep(Preset { name, look: self.look, backdrop });
@@ -291,7 +347,7 @@ impl App {
 
     /// The icon beside the clock, the keys, and closing the window.
     fn answer(&mut self) {
-        if self.starts.demo {
+        if self.is_trial() {
             return;
         }
         if self.tray.is_none() {
@@ -341,7 +397,10 @@ impl App {
 
     /// While GlowCam is only an icon and nothing needs the picture, the webcam and its light are off.
     fn mind_the_camera(&mut self) {
-        if self.starts.demo {
+        if self.is_trial() {
+            if self.starts.picture.is_some() && self.camera.is_none() {
+                self.open_camera();
+            }
             return;
         }
         let busy = self.photo_due.is_some() || self.recording().is_some();
@@ -384,6 +443,7 @@ impl eframe::App for App {
     /// its own thread, so it does not slow down.
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.answer();
+        self.answer_calls();
         self.virtual_camera.tick(self.copies());
         self.mind_the_camera();
         self.update_picture();
@@ -391,6 +451,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        mcp::forget(self.is_trial());
         self.remember(true);
         self.close_camera();
     }

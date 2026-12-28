@@ -1,7 +1,7 @@
 //! Everything on the right of the window: looks, sliders, camera and settings.
 
-use crate::app::{App, BUILT_IN, Tab};
-use crate::camera::{Camera, Command, Control, Frame, SMOOTH, SMOOTH_EXPOSURE, contrast};
+use crate::app::{App, BUILT_IN, LONGEST_NAME, Tab, can_be_called};
+use crate::camera::{Command, Control, Frame, SMOOTH, contrast, is_smooth, make_smooth};
 use crate::filter::Back;
 use crate::record::Progress;
 use crate::settings;
@@ -203,11 +203,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             for (i, name) in names.iter().enumerate() {
                 let mine = i.checked_sub(BUILT_IN.len());
-                let inside = match mine {
-                    Some(m) => self.look.switched(self.settings.presets[m].look),
-                    None => self.look.restyled(BUILT_IN[i].1),
-                };
-                let mut button = ui.add(egui::Button::selectable(self.look == inside, name));
+                let mut button = ui.add(egui::Button::selectable(self.wears(i), name));
                 if self.settings.hotkeys && i < 9 {
                     button = button.on_hover_text(format!("Ctrl+Alt+{}", i + 1));
                 }
@@ -235,15 +231,15 @@ impl App {
             let mut open = true;
             ui.horizontal(|ui| {
                 let hint = "Name, such as Work";
-                let field =
-                    ui.add(egui::TextEdit::singleline(&mut name).hint_text(hint).desired_width(150.0).char_limit(24));
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut name).hint_text(hint).desired_width(150.0).char_limit(LONGEST_NAME),
+                );
                 let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if name.is_empty() && !field.has_focus() && !field.lost_focus() {
                     field.request_focus();
                 }
                 let tidy = name.trim();
-                let taken = BUILT_IN.iter().any(|(built_in, _)| built_in.eq_ignore_ascii_case(tidy));
-                let good = !tidy.is_empty() && !taken;
+                let good = can_be_called(tidy);
                 if ui.add_enabled(good, egui::Button::new("Save")).clicked() || (enter && good) {
                     self.keep_preset(tidy.to_owned());
                     open = false;
@@ -398,7 +394,7 @@ impl App {
         let frame = camera.shared.frame.lock().unwrap().clone();
         smooth_motion(ui, &controls, frame.as_deref(), &mut told);
         for control in controls.iter().filter(|c| c.name != SMOOTH) {
-            camera_control(ui, camera, control, &mut told);
+            camera_control(ui, control, &mut told);
         }
         if !controls.is_empty() && ui.button("Reset camera").clicked() {
             told = Some(Command::Reset);
@@ -412,7 +408,7 @@ impl App {
     }
 
     fn program(&mut self, ui: &mut egui::Ui) {
-        if self.is_demo() {
+        if self.is_trial() {
             return;
         }
         section(ui, "GlowCam");
@@ -493,36 +489,25 @@ fn smooth_motion(ui: &mut egui::Ui, controls: &[Control], frame: Option<&Frame>,
         let hint =
             "Keeps the video at full speed in a dark room. Without it the picture is cleaner there, but it stutters.";
         if ui.checkbox(&mut on, SMOOTH).on_hover_text(hint).changed() {
-            *told = Some(Command::Value(SMOOTH, f64::from(u8::from(on))));
+            *told = make_smooth(controls, on);
         }
         return;
     }
-    let Some(exposure) = controls.iter().find(|c| c.name == "Exposure" && c.auto.is_some()) else {
-        return;
-    };
-    let mut on = exposure.auto == Some(false) && exposure.value <= SMOOTH_EXPOSURE;
+    let Some(mut on) = is_smooth(controls) else { return };
     let hint = "Keeps the picture at full speed in a dim room. It will look darker.";
     if ui.checkbox(&mut on, "Smooth motion").on_hover_text(hint).changed() {
-        *told = Some(if on {
-            Command::Value("Exposure", SMOOTH_EXPOSURE.clamp(exposure.min, exposure.max))
-        } else {
-            Command::Auto("Exposure", true)
-        });
+        *told = make_smooth(controls, on);
     }
     if on && frame.is_some_and(|f| contrast(f) < 12.0) {
         ui.colored_label(RED, "It is too dark here for Smooth motion. Turn it off, or turn on a light.");
     }
 }
 
-fn camera_control(ui: &mut egui::Ui, camera: &Camera, control: &Control, told: &mut Option<Command>) {
+fn camera_control(ui: &mut egui::Ui, control: &Control, told: &mut Option<Command>) {
     let mut value = control.value;
     ui.horizontal(|ui| {
         let slider = Slider::new(&mut value, control.min..=control.max).step_by(control.step).text(control.name);
         if ui.add(slider).changed() {
-            // Shown straight away; the camera thread reads back what the camera accepted.
-            for c in camera.shared.controls.lock().unwrap().iter_mut().filter(|c| c.name == control.name) {
-                c.value = value;
-            }
             *told = Some(Command::Value(control.name, value));
         }
         if let Some(mut auto) = control.auto

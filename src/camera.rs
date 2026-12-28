@@ -8,6 +8,7 @@ use crate::mesh::Mapper;
 use crate::segment::{self, Segmenter};
 use crate::settings::{Controls, Kept};
 use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -110,6 +111,7 @@ pub struct Control {
     pub auto: Option<bool>,
 }
 
+#[derive(Clone, Copy, Debug)]
 pub enum Command {
     Value(&'static str, f64),
     Auto(&'static str, bool),
@@ -288,6 +290,18 @@ impl Camera {
     }
 }
 
+impl Camera {
+    /// A picture file in place of a webcam.
+    pub fn picture(path: PathBuf, wanted: Option<&str>, on_frame: impl Fn() + Send + 'static) -> Self {
+        let shared = Arc::new(Shared::default());
+        *shared.status.lock().unwrap() = "Starting the camera…".into();
+        let (commands, inbox) = channel();
+        let (state, second) = (shared.clone(), wanted == Some(PICTURES[1].1));
+        let thread = std::thread::spawn(move || run_picture(&state, &inbox, &on_frame, &path, second));
+        Self { shared, commands, thread: Some(thread) }
+    }
+}
+
 impl Drop for Camera {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
@@ -354,20 +368,7 @@ fn run(
         return Ok(());
     }
 
-    let (face_tx, face_rx) = sync_channel(1);
-    let face_state = shared.clone();
-    let faces = std::thread::Builder::new()
-        .name("faces".into())
-        .spawn(move || track_faces(&face_state, &face_rx))
-        .expect("a thread");
-
-    let (cut_tx, cut_rx) = sync_channel(1);
-    let cut_state = shared.clone();
-    let cutter = std::thread::Builder::new()
-        .name("outline".into())
-        .spawn(move || cut_out(&cut_state, &cut_rx))
-        .expect("a thread");
-
+    let finders = Finders::start(shared);
     let auto_exposure = shared.controls.lock().unwrap().iter().any(|c| c.name == "Exposure" && c.auto.is_some());
     // The controls go back to how the person left them on this camera.
     let kept = kept.get(id);
@@ -390,8 +391,7 @@ fn run(
     *shared.controls.lock().unwrap() = read_controls(&device);
     let watch_speed = !kept.is_some_and(|k| k.contains_key("Exposure"))
         && !shared.controls.lock().unwrap().iter().any(|c| c.name == SMOOTH);
-    let result =
-        pump(shared, inbox, &**on_frame, &reader, &ready, &device, &face_tx, &cut_tx, watch_speed, &mut borrowed);
+    let result = pump(shared, inbox, &**on_frame, &reader, &ready, &device, &finders, watch_speed, &mut borrowed);
 
     // Other apps would be left with a dark webcam otherwise.
     if auto_exposure {
@@ -400,15 +400,154 @@ fn run(
     for command in &borrowed {
         apply(&device, &[], command);
     }
-    drop((face_tx, cut_tx));
-    let _ = faces.join();
-    let _ = cutter.join();
+    finders.stop();
     let _ = reader.RemoveFrameArrived(token);
     if let Ok(stop) = reader.StopAsync() {
         let _ = stop.join();
     }
     let _ = capture.Close();
     result
+}
+
+/// The threads that look for the face and the outline.
+struct Finders {
+    faces: SyncSender<Arc<Frame>>,
+    cutter: SyncSender<Arc<Frame>>,
+    threads: [JoinHandle<()>; 2],
+}
+
+impl Finders {
+    fn start(shared: &Arc<Shared>) -> Self {
+        let ((faces, face_inbox), (cutter, cut_inbox)) = (sync_channel(1), sync_channel(1));
+        let (one, two) = (shared.clone(), shared.clone());
+        let named = |name: &str| std::thread::Builder::new().name(name.into());
+        let threads = [
+            named("faces").spawn(move || track_faces(&one, &face_inbox)).expect("a thread"),
+            named("outline").spawn(move || cut_out(&two, &cut_inbox)).expect("a thread"),
+        ];
+        Self { faces, cutter, threads }
+    }
+
+    /// Puts a new picture up to be drawn, and has it looked at.
+    fn hand_out(&self, shared: &Shared, frame: Frame) {
+        let frame = Arc::new(frame);
+        shared.frames.store(frame.seq, Ordering::Relaxed);
+        shared.arrived(frame.clone());
+        shared.status.lock().unwrap().clear();
+        // The tracker takes the newest frame when it is free; it never holds up the picture.
+        let _ = self.faces.try_send(frame.clone());
+        if shared.want_cutout.load(Ordering::Relaxed) {
+            let background = shared.want_background.load(Ordering::Relaxed);
+            // A tan is fine with an outline that is a moment old, which saves a lot of work.
+            if frame.seq.is_multiple_of(if background { 2 } else { 3 }) {
+                let _ = self.cutter.try_send(frame);
+            }
+        } else {
+            shared.cutouts.lock().unwrap().clear();
+        }
+    }
+
+    fn stop(self) {
+        drop((self.faces, self.cutter));
+        for thread in self.threads {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// `glowcam --picture FILE`: the picture over and over, looked at like any webcam's. Windows'
+/// cameras are never asked for here, whatever goes wrong with the file.
+fn run_picture(shared: &Arc<Shared>, inbox: &Receiver<Command>, on_frame: &dyn Fn(), path: &Path, second: bool) {
+    let Ok(picture) = image::open(path) else {
+        *shared.status.lock().unwrap() = format!("{} could not be opened as a JPG or PNG picture.", path.display());
+        return on_frame();
+    };
+    let (width, height) = (1280, 720);
+    let mut picture = picture.resize_to_fill(width, height, image::imageops::FilterType::Triangle).into_rgba8();
+    if second {
+        image::imageops::flip_horizontal_in_place(&mut picture);
+    }
+    let mut data = picture.into_raw();
+    data.as_chunks_mut::<4>().0.iter_mut().for_each(|px| px.swap(0, 2));
+    *shared.cameras.lock().unwrap() = PICTURES.map(|(name, id)| (name.into(), id.into())).into();
+    *shared.using.lock().unwrap() = PICTURES[usize::from(second)].1.into();
+    *shared.controls.lock().unwrap() = pretend_controls();
+    let finders = Finders::start(shared);
+    for seq in 1.. {
+        if shared.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        for command in inbox.try_iter() {
+            pretend(&mut shared.controls.lock().unwrap(), &command);
+        }
+        finders.hand_out(shared, Frame { width, height, data: data.clone(), seq, time: crate::record::now() });
+        on_frame();
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    finders.stop();
+}
+
+/// The cameras `--picture` offers, as name and id. The second one has the picture the other way round.
+pub const PICTURES: [(&str, &str); 2] = [("Picture", "picture-1"), ("Picture, turned", "picture-2")];
+
+/// A webcam that can do everything. They move and are kept, but change nothing in the picture.
+pub fn pretend_controls() -> Vec<Control> {
+    let control = |name, min, max, step, default, has_auto: bool| Control {
+        name,
+        min,
+        max,
+        step,
+        default,
+        value: default,
+        auto: has_auto.then_some(true),
+    };
+    vec![
+        control("Exposure", -11.0, -2.0, 1.0, -6.0, true),
+        control("Brightness", 0.0, 255.0, 1.0, 128.0, false),
+        control("Contrast", 0.0, 255.0, 1.0, 128.0, false),
+        control("White balance", 2000.0, 6500.0, 10.0, 4000.0, true),
+        control("Hue", -180.0, 180.0, 1.0, 0.0, false),
+        control("Backlight", 0.0, 1.0, 1.0, 0.0, false),
+        control("Focus", 0.0, 250.0, 5.0, 0.0, true),
+        control("Zoom", 100.0, 500.0, 1.0, 100.0, false),
+        control("Pan", -10.0, 10.0, 1.0, 0.0, false),
+        control("Tilt", -10.0, 10.0, 1.0, 0.0, false),
+        control(SMOOTH, 0.0, 1.0, 1.0, 1.0, false),
+    ]
+}
+
+fn pretend(controls: &mut [Control], command: &Command) {
+    for control in controls.iter_mut().filter(|c| command.sets(c.name)) {
+        match command {
+            Command::Value(_, value) => {
+                (control.value, control.auto) = (*value, control.auto.map(|_| false));
+            }
+            Command::Auto(_, on) => control.auto = control.auto.map(|_| *on),
+            Command::Reset => (control.value, control.auto) = (control.default, control.auto.map(|_| true)),
+        }
+    }
+}
+
+/// Whether the video keeps its speed in the dark, or None if this webcam gives no say in it.
+pub fn is_smooth(controls: &[Control]) -> Option<bool> {
+    if let Some(smooth) = controls.iter().find(|c| c.name == SMOOTH) {
+        return Some(smooth.value > 0.5);
+    }
+    let exposure = controls.iter().find(|c| c.name == "Exposure")?;
+    exposure.auto.map(|auto| !auto && exposure.value <= SMOOTH_EXPOSURE)
+}
+
+/// What to tell the camera for that.
+pub fn make_smooth(controls: &[Control], on: bool) -> Option<Command> {
+    if controls.iter().any(|c| c.name == SMOOTH) {
+        return Some(Command::Value(SMOOTH, f64::from(u8::from(on))));
+    }
+    let exposure = controls.iter().find(|c| c.name == "Exposure" && c.auto.is_some())?;
+    Some(if on {
+        Command::Value("Exposure", SMOOTH_EXPOSURE.clamp(exposure.min, exposure.max))
+    } else {
+        Command::Auto("Exposure", true)
+    })
 }
 
 /// How far the light parts of a picture are from the dark ones, 0 to 255.
@@ -515,8 +654,7 @@ fn pump(
     reader: &MediaFrameReader,
     ready: &Receiver<()>,
     device: &VideoDeviceController,
-    faces: &SyncSender<Arc<Frame>>,
-    cutter: &SyncSender<Arc<Frame>>,
+    finders: &Finders,
     watch_speed: bool,
     borrowed: &mut Vec<Command>,
 ) -> Result<()> {
@@ -580,21 +718,7 @@ fn pump(
             lift.reset();
         }
         shared.lifted.store((lift.amount * 100.0) as u64, Ordering::Relaxed);
-        let frame = Arc::new(frame);
-        shared.frames.store(seq, Ordering::Relaxed);
-        shared.arrived(frame.clone());
-        shared.status.lock().unwrap().clear();
-        // The tracker takes the newest frame when it is free; it never holds up the picture.
-        let _ = faces.try_send(frame.clone());
-        if shared.want_cutout.load(Ordering::Relaxed) {
-            let background = shared.want_background.load(Ordering::Relaxed);
-            // A tan is fine with an outline that is a moment old, which saves a lot of work.
-            if frame.seq.is_multiple_of(if background { 2 } else { 3 }) {
-                let _ = cutter.try_send(frame);
-            }
-        } else {
-            shared.cutouts.lock().unwrap().clear();
-        }
+        finders.hand_out(shared, frame);
         on_frame();
     }
     Ok(())
@@ -835,6 +959,11 @@ const CONTROLS: [(&str, Getter); 10] = [
     ("Pan", VideoDeviceController::Pan),
     ("Tilt", VideoDeviceController::Tilt),
 ];
+
+/// Every control a webcam may have, besides Smooth motion.
+pub fn control_names() -> impl Iterator<Item = &'static str> {
+    CONTROLS.iter().map(|(name, _)| *name)
+}
 
 /// Only what this camera really supports.
 fn read_controls(device: &VideoDeviceController) -> Vec<Control> {
