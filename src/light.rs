@@ -67,10 +67,7 @@ impl Light {
 
     pub fn towards(self, goal: Self, t: f32) -> Self {
         let mix = |a: f32, b: f32| a + (b - a) * t;
-        Self {
-            gain: std::array::from_fn(|i| mix(self.gain[i], goal.gain[i])),
-            gamma: mix(self.gamma, goal.gamma),
-        }
+        Self { gain: std::array::from_fn(|i| mix(self.gain[i], goal.gain[i])), gamma: mix(self.gamma, goal.gamma) }
     }
 
     /// The same change done partly: 0 does nothing.
@@ -82,8 +79,7 @@ impl Light {
     pub fn on_skin(self, [cb, cr, light]: [f32; 3]) -> [f32; 3] {
         let (b, r) = ((cb - 0.5) * 1.772, (cr - 0.5) * 1.402);
         let rgb = [light + r, light - 0.344_136 * (cb - 0.5) - 0.714_136 * (cr - 0.5), light + b];
-        let [r, g, b]: [f32; 3] =
-            std::array::from_fn(|i| (rgb[i] * self.gain[i]).clamp(0.0, 1.0).powf(self.gamma));
+        let [r, g, b]: [f32; 3] = std::array::from_fn(|i| (rgb[i] * self.gain[i]).clamp(0.0, 1.0).powf(self.gamma));
         [
             0.5 - 0.168_736 * r - 0.331_264 * g + 0.5 * b,
             0.5 + 0.5 * r - 0.418_688 * g - 0.081_312 * b,

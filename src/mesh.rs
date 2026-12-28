@@ -79,11 +79,12 @@ impl Square {
                 (x - start[0], y - start[1])
             })
             .collect();
-        for (i, px) in out.chunks_exact_mut(3).enumerate() {
+        for (i, px) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let (x, y) = ((i % SIZE) as f32, (i / SIZE) as f32);
             for (ox, oy) in &offsets {
                 // The same as `out`, with the slow parts done once for the whole picture.
-                let (fx, fy) = (start[0] + x * along[0] - y * along[1] + ox, start[1] + x * along[1] + y * along[0] + oy);
+                let (fx, fy) =
+                    (start[0] + x * along[0] - y * along[1] + ox, start[1] + x * along[1] + y * along[0] + oy);
                 let (fx, fy) = (fx - 0.5, fy - 0.5);
                 if fx < 0.0 || fy < 0.0 || fx >= (w - 1) as f32 || fy >= (h - 1) as f32 {
                     continue;
@@ -191,7 +192,7 @@ mod tests {
         for (side, turn) in [(250.0, 0.3), (560.0, -0.2), (500.0, 0.0)] {
             let square = Square { middle: [640.0, 360.0], side, turn };
             let cut = square.cut(&frame);
-            for (i, px) in cut.chunks_exact(3).enumerate().step_by(97) {
+            for (i, px) in cut.as_chunks::<3>().0.iter().enumerate().step_by(97) {
                 let [x, y] = square.out((i % SIZE) as f32 + 0.5, (i / SIZE) as f32 + 0.5);
                 let (sx, sy) = (px[0] * 255.0 * 8.0 + 4.0, px[1] * 255.0 * 4.0 + 2.0);
                 assert!((sx - x).abs() < 6.0 && (sy - y).abs() < 4.0, "{x},{y} came from {sx},{sy}");
@@ -202,10 +203,7 @@ mod tests {
     #[test]
     fn maps_the_drawn_face() {
         let frame = demo::frame(1);
-        let found = Found {
-            face: FaceBox { x: 490.0, y: 205.0, w: 300.0, h: 350.0 },
-            points: demo::POINTS,
-        };
+        let found = Found { face: FaceBox { x: 490.0, y: 205.0, w: 300.0, h: 350.0 }, points: demo::POINTS };
         let map = Mapper::new().unwrap().start(&frame, &found).unwrap().expect("a face");
         for (point, [x, y]) in [(468, [575.0, 300.0]), (473, [705.0, 300.0]), (13, [640.0, 452.0])] {
             let [mx, my] = map[point];

@@ -31,11 +31,13 @@ pub enum Ask {
     Quit,
 }
 
+type Shown = (wgpu::TextureView, (u32, u32), u64);
+
 /// What the window can see of it.
 #[derive(Default)]
 pub struct Board {
     /// The finished picture and its size. The number goes up when it is a new texture.
-    pub picture: Mutex<Option<(wgpu::TextureView, (u32, u32), u64)>>,
+    pub picture: Mutex<Option<Shown>>,
     pub state: Mutex<State>,
     /// Whether anyone can see the window. If not, it is not asked to draw.
     pub window: AtomicBool,

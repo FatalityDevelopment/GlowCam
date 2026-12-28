@@ -43,7 +43,7 @@ impl Detector {
     pub fn track(&mut self, frame: &Frame) -> Result<Option<Found>> {
         self.checks += 1;
         // Now and then the whole picture is searched again, in case someone nearer has arrived.
-        let near = self.last.filter(|_| self.checks % 60 != 0);
+        let near = self.last.filter(|_| !self.checks.is_multiple_of(60));
         let mut found = match near {
             Some(face) => self.close_up(frame, face)?,
             None => None,
@@ -60,10 +60,8 @@ impl Detector {
 
     fn close_up(&self, frame: &Frame, face: FaceBox) -> Result<Option<Found>> {
         let scale = (face.h * 1.7 / HEIGHT as f32).max(0.5);
-        let from = (
-            face.x + face.w / 2.0 - scale * WIDTH as f32 / 2.0,
-            face.y + face.h / 2.0 - scale * HEIGHT as f32 / 2.0,
-        );
+        let from =
+            (face.x + face.w / 2.0 - scale * WIDTH as f32 / 2.0, face.y + face.h / 2.0 - scale * HEIGHT as f32 / 2.0);
         self.search(frame, from, scale)
     }
 
@@ -115,8 +113,7 @@ mod tests {
 
     #[test]
     fn finds_the_drawn_face_where_it_is() {
-        let Found { face: found, points } =
-            Detector::new().unwrap().track(&demo::frame(1)).unwrap().expect("a face");
+        let Found { face: found, points } = Detector::new().unwrap().track(&demo::frame(1)).unwrap().expect("a face");
         for (point, drawn) in points.iter().zip(demo::POINTS) {
             let off = (point[0] - drawn[0]).hypot(point[1] - drawn[1]);
             // A drawing is not a real face, so this only checks each point is the right feature.

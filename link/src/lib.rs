@@ -9,8 +9,8 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, INVALID_HANDLE_VAL
 use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
-    OpenFileMappingW, PAGE_READWRITE, UnmapViewOfFile,
+    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW,
+    PAGE_READWRITE, UnmapViewOfFile,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::core::{HSTRING, Result, w};
@@ -71,9 +71,7 @@ impl Link {
         let size = (HEADER + SIZE * SLOTS as usize) as u32;
         let mut made = Err(windows::core::Error::empty());
         for name in names(name) {
-            made = unsafe {
-                CreateFileMappingW(INVALID_HANDLE_VALUE, Some(&security), PAGE_READWRITE, 0, size, &name)
-            };
+            made = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, Some(&security), PAGE_READWRITE, 0, size, &name) };
             if made.is_ok() {
                 break;
             }
@@ -86,9 +84,8 @@ impl Link {
     pub fn open(name: &str) -> Result<Self> {
         let [global, local] = names(name);
         let access = (FILE_MAP_READ | FILE_MAP_WRITE).0;
-        let handle = unsafe {
-            OpenFileMappingW(access, false, &global).or_else(|_| OpenFileMappingW(access, false, &local))?
-        };
+        let handle =
+            unsafe { OpenFileMappingW(access, false, &global).or_else(|_| OpenFileMappingW(access, false, &local))? };
         Self::map(handle)
     }
 

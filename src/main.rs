@@ -8,9 +8,12 @@ mod face;
 mod filter;
 mod lift;
 mod light;
+mod mcp;
 mod mesh;
 mod ml;
+mod options;
 mod record;
+mod remote;
 mod segment;
 mod selftest;
 mod settings;
@@ -34,13 +37,23 @@ fn main() -> eframe::Result {
             std::process::exit(if job().is_ok() { 0 } else { 1 });
         }
     }
-    let demo = args.iter().any(|a| a == "--demo");
+    let has = |name: &str| args.iter().any(|a| a == name);
     let start = app::Start {
-        demo,
-        blur: args.iter().any(|a| a == "--blur"),
-        hidden: args.iter().any(|a| a == "--hidden"),
+        demo: has("--demo"),
+        // Without a file there is nothing to show, but the webcam still stays off.
+        picture: args.iter().position(|a| a == "--picture").map(|i| {
+            let file = args.get(i + 1).map(String::as_str).unwrap_or_default();
+            std::path::absolute(file).unwrap_or_default()
+        }),
+        blur: has("--blur"),
+        hidden: has("--hidden"),
     };
-    if !demo && !tray::is_only_one(!start.hidden) {
+    // An AI agent starts GlowCam like this, to talk to the one that is open.
+    if args.first().is_some_and(|a| a == "mcp") {
+        mcp::serve(&start, &args[1..]);
+        return Ok(());
+    }
+    if !start.is_trial() && !tray::is_only_one(!start.hidden) {
         return Ok(());
     }
 
