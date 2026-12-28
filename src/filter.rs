@@ -1,6 +1,6 @@
 //! The GPU side: uploads a camera frame, smooths a half-size copy, then draws the finished picture.
 
-use crate::camera::Frame;
+use crate::camera::{Frame, Needs};
 use crate::face::Sighting;
 use crate::light::Light;
 use crate::mesh;
@@ -147,13 +147,17 @@ impl Look {
     };
 
     /// Whether anything has to sit exactly on the face.
-    pub fn is_exact(&self) -> bool {
+    fn is_exact(&self) -> bool {
         self.on && [self.lips, self.blush, self.iris, self.big_eyes, self.slim].iter().any(|v| *v > 0.0)
     }
 
-    /// Whether the outline of the person is needed: for a background, or to keep a tan off the room.
-    pub fn needs_person(&self) -> bool {
-        self.back != Back::Real || (self.on && self.tan > 0.0)
+    pub fn needs(&self) -> Needs {
+        Needs {
+            background: self.back != Back::Real,
+            // To keep a tan off the room.
+            outline: self.on && self.tan > 0.0,
+            exact: self.is_exact(),
+        }
     }
 
     /// Another preset's look, keeping how the picture is shown and the background.
@@ -1187,16 +1191,17 @@ mod tests {
         let (frame, scene) = (demo::frame(1), Scene::whole(Some(demo::mapped()), 1.0));
         let mut filter = Filter::new(&device);
         filter.set_person(&device, &queue, &demo::person());
-        for (name, back, send) in [
-            ("filters", Back::Real, false),
-            ("filters and blur", Back::Blur, false),
-            ("filters, blur and sending", Back::Blur, true),
+        for (name, back, send, tan) in [
+            ("filters", Back::Real, false, 0.0),
+            ("filters and tan", Back::Real, false, 1.0),
+            ("filters and blur", Back::Blur, false, 0.0),
+            ("filters, blur and sending", Back::Blur, true, 0.0),
         ] {
             let mut times: Vec<f64> = (0..200)
                 .map(|_| {
                     let t = std::time::Instant::now();
                     filter.upload(&device, &queue, &frame);
-                    filter.render(&device, &queue, &Look { back, ..all }, &scene, send);
+                    filter.render(&device, &queue, &Look { back, tan, ..all }, &scene, send);
                     if send {
                         filter.sent(&device, |bytes| drop(bytes.to_vec()));
                     } else {

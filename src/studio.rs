@@ -1,12 +1,13 @@
 //! The picture itself, made on a thread of its own. The window only shows it, so calls and
 //! recordings keep their full speed while the window is hidden or Windows is locked.
 
-use crate::camera::{Frame, Shared};
+use crate::camera::{Frame, Ready, Shared};
 use crate::demo;
 use crate::face::{Sighting, Steady};
 use crate::filter::{Filter, Look, Scene};
 use crate::light::{Framing, Light};
 use crate::record::{self, Recorder};
+use crate::segment;
 use crate::sound::Mic;
 use crate::vcam::Viewer;
 use eframe::{egui, wgpu};
@@ -157,6 +158,7 @@ impl Work {
     }
 
     fn run(mut self, inbox: &Receiver<Ask>) {
+        crate::camera::go_first();
         loop {
             let busy = self.recorder.is_some() || self.viewer.find().is_some();
             let wait = if self.demo.is_some() && busy { 33 } else { 200 };
@@ -231,29 +233,23 @@ impl Work {
             return true;
         }
         let Some(camera) = &self.camera else { return false };
-        let mut frame = camera.frame.lock().unwrap().clone();
-        let wanted = self.look.needs_person();
-        camera.want_cutout.store(wanted, Ordering::Relaxed);
-        let cutout = if wanted { camera.cutout.lock().unwrap().clone() } else { None };
-        if let Some(cutout) = cutout {
-            if cutout.frame.seq != self.last_seq {
-                self.filter.set_person(&self.device, &self.queue, &cutout.mask);
+        let needs = self.look.needs();
+        camera.need(needs);
+        let Some(Ready { frame, mask, seen }) = camera.newest(needs) else { return false };
+        if frame.seq <= self.last_seq {
+            return false;
+        }
+        match mask {
+            Some(mask) => {
+                let mask = segment::with_head(&mask, seen.as_ref());
+                self.filter.set_person(&self.device, &self.queue, &mask);
             }
-            frame = Some(cutout.frame);
-        } else {
-            self.filter.forget_person(&self.device, &self.queue);
+            None => self.filter.forget_person(&self.device, &self.queue),
         }
-        let exact = self.look.is_exact();
-        camera.want_exact.store(exact, Ordering::Relaxed);
-        if exact && !wanted {
-            let checked = camera.checked.lock().unwrap().clone();
-            frame = checked.or(frame);
-        }
-        let seen = *camera.sighting.lock().unwrap();
-        let Some(frame) = frame.filter(|f| f.seq != self.last_seq) else { return false };
         self.last_seq = frame.seq;
+        // By the camera's clock. On ours, a picture drawn late would seem to move at another speed.
+        let dt = ((frame.time - self.taken) as f32 / 1e7).clamp(0.005, 0.5);
         self.taken = frame.time;
-        let dt = self.last_frame.elapsed().as_secs_f32().clamp(0.001, 0.5);
         self.last_frame = Instant::now();
         self.fps += (1.0 / dt - self.fps) * 0.05;
         self.show(&frame);

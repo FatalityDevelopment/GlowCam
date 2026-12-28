@@ -38,7 +38,7 @@ fn report(quick: bool) -> String {
         if let Some(frame) = frame.filter(|f| f.seq != last) {
             last = frame.seq;
             size = (frame.width, frame.height);
-            let face = *shared.sighting.lock().unwrap();
+            let face = shared.sightings.lock().unwrap().back().and_then(|s| s.1);
             let t = Instant::now();
             filter.upload(&device, &queue, &frame);
             filter.render(&device, &queue, &Look::NATURAL, &Scene::whole(face, 1.0), false);
@@ -63,11 +63,12 @@ fn report(quick: bool) -> String {
     }
     let each = shared.face_micros.load(Ordering::Relaxed) as f64 / 1000.0 / checks.max(1) as f64;
     let _ = writeln!(out, "face checks   {checks}, face found in {found}, {each:.1} ms each");
+    shared.want_background.store(true, Ordering::Relaxed);
     shared.want_cutout.store(true, Ordering::Relaxed);
     std::thread::sleep(Duration::from_secs(4));
-    let cutout = shared.cutout.lock().unwrap().clone();
+    let cutout = shared.cutouts.lock().unwrap().back().cloned();
     shared.want_cutout.store(false, Ordering::Relaxed);
-    let cutouts = shared.cutouts.load(Ordering::Relaxed);
+    let cutouts = shared.cutout_count.load(Ordering::Relaxed);
     let each = shared.cutout_micros.load(Ordering::Relaxed) as f64 / 1000.0 / cutouts.max(1) as f64;
     let _ = writeln!(out, "backgrounds   {cutouts} outlines, {each:.1} ms each");
     if let Some(cutout) = cutout {

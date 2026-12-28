@@ -70,11 +70,20 @@ impl Square {
         // Where pixels would be skipped, four are averaged. Otherwise it blends between neighbours.
         let many = if self.side > SIZE as f32 * 1.6 { 2 } else { 1 };
         let share = 1.0 / (many * many) as f32 / 255.0;
+        let start = self.out(0.0, 0.0);
+        let along = [self.turn.cos(), self.turn.sin()].map(|v| v * self.side / SIZE as f32);
+        let offsets: Vec<(f32, f32)> = (0..many * many)
+            .map(|k| {
+                let inside = |n: usize| (n as f32 + 0.5) / many as f32;
+                let [x, y] = self.out(inside(k % many), inside(k / many));
+                (x - start[0], y - start[1])
+            })
+            .collect();
         for (i, px) in out.chunks_exact_mut(3).enumerate() {
             let (x, y) = ((i % SIZE) as f32, (i / SIZE) as f32);
-            for k in 0..many * many {
-                let inside = |n: usize| (n as f32 + 0.5) / many as f32;
-                let [fx, fy] = self.out(x + inside(k % many), y + inside(k / many));
+            for (ox, oy) in &offsets {
+                // The same as `out`, with the slow parts done once for the whole picture.
+                let (fx, fy) = (start[0] + x * along[0] - y * along[1] + ox, start[1] + x * along[1] + y * along[0] + oy);
                 let (fx, fy) = (fx - 0.5, fy - 0.5);
                 if fx < 0.0 || fy < 0.0 || fx >= (w - 1) as f32 || fy >= (h - 1) as f32 {
                     continue;
@@ -89,10 +98,12 @@ impl Square {
                 let (ix, iy) = (fx as usize, fy as usize);
                 let (tx, ty) = (fx - ix as f32, fy - iy as f32);
                 let at = (iy * w + ix) * 4;
+                let (upper, lower) = (&frame.data[at..at + 8], &frame.data[at + w * 4..at + w * 4 + 8]);
                 for (channel, v) in px.iter_mut().enumerate() {
-                    let get = |offset: usize| f32::from(frame.data[at + offset + 2 - channel]);
-                    let top = get(0) * (1.0 - tx) + get(4) * tx;
-                    let bottom = get(w * 4) * (1.0 - tx) + get(w * 4 + 4) * tx;
+                    let [a, b, c, d] =
+                        [upper[2 - channel], upper[6 - channel], lower[2 - channel], lower[6 - channel]].map(f32::from);
+                    let top = a * (1.0 - tx) + b * tx;
+                    let bottom = c * (1.0 - tx) + d * tx;
                     *v += (top * (1.0 - ty) + bottom * ty) * share;
                 }
             }
@@ -168,6 +179,22 @@ mod tests {
         assert!((square.side - 150.0).abs() < 0.1 && (square.turn.to_degrees() - 30.0).abs() < 0.1, "{square:?}");
         let [x, y] = square.out(128.0, 128.0);
         assert!((x - 200.0).abs() < 0.1 && (y - 200.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn cuts_out_exactly_its_square() {
+        // Every pixel holds its own place, so the cut shows where each value came from.
+        let data = (0..720 * 1280_u32).flat_map(|i| [0, (i / 1280 / 4) as u8, (i % 1280 / 8) as u8, 255]).collect();
+        let frame = Frame { width: 1280, height: 720, data, seq: 1, time: 0 };
+        for (side, turn) in [(250.0, 0.3), (560.0, -0.2), (500.0, 0.0)] {
+            let square = Square { middle: [640.0, 360.0], side, turn };
+            let cut = square.cut(&frame);
+            for (i, px) in cut.chunks_exact(3).enumerate().step_by(97) {
+                let [x, y] = square.out((i % SIZE) as f32 + 0.5, (i / SIZE) as f32 + 0.5);
+                let (sx, sy) = (px[0] * 255.0 * 8.0 + 4.0, px[1] * 255.0 * 4.0 + 2.0);
+                assert!((sx - x).abs() < 6.0 && (sy - y).abs() < 4.0, "{x},{y} came from {sx},{sy}");
+            }
+        }
     }
 
     #[test]

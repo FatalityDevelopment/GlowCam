@@ -418,7 +418,7 @@ impl eframe::App for App {
                 && self.camera.as_ref().is_some_and(|c| c.shared.cutout_broken.load(Ordering::Relaxed))
             {
                 format!("{:.0} fps, the background filter is not working, so everything is blurred or covered", self.state.fps)
-            } else if self.look.needs_person()
+            } else if self.look.needs().outline
                 && self.camera.as_ref().is_some_and(|c| c.shared.cutout_broken.load(Ordering::Relaxed))
             {
                 format!("{:.0} fps, finding your outline is not working, so the tan is off", self.state.fps)

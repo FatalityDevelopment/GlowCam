@@ -1,7 +1,9 @@
 //! Tells the person from the background with Google's MediaPipe selfie model, built into the app.
 
-use crate::camera::Frame;
+use crate::camera::{Frame, Mask};
+use crate::face::Sighting;
 use crate::ml::Model;
+use std::borrow::Cow;
 use windows::core::Result;
 
 const MODEL: &[u8] = include_bytes!("../models/selfie_segmentation_landscape.onnx");
@@ -11,6 +13,8 @@ pub const HEIGHT: usize = 144;
 pub struct Segmenter {
     model: Model,
     last: Vec<f32>,
+    /// How much brighter the model gets the picture.
+    gain: f32,
 }
 
 impl Segmenter {
@@ -20,7 +24,7 @@ impl Segmenter {
         assert_eq!(onnx[..2], [8, 10], "the model file has changed");
         onnx[1] = 8;
         let model = Model::new(&onnx, &[1, 3, HEIGHT as i64, WIDTH as i64], &["alphas"])?;
-        Ok(Self { model, last: Vec::new() })
+        Ok(Self { model, last: Vec::new(), gain: 1.0 })
     }
 
     /// Forgets the last outline, so an old one is not eased into a new scene.
@@ -32,7 +36,13 @@ impl Segmenter {
     pub fn person(&mut self, frame: &Frame) -> Result<Vec<u8>> {
         let scale = (frame.width as f32 / WIDTH as f32, frame.height as f32 / HEIGHT as f32);
         let mut input = frame.shrink(WIDTH, HEIGHT, (0.0, 0.0), scale);
-        input.iter_mut().for_each(|v| *v /= 255.0);
+        // In a dark picture the model finds nobody, or takes the whole room for a person.
+        let mut sorted = input.clone();
+        let bright = *sorted.select_nth_unstable_by(input.len() * 98 / 100, f32::total_cmp).1;
+        let gain = (204.0 / bright.max(1.0)).clamp(1.0, 10.0);
+        // Changed gently, except at the start, so the outline does not flicker with the light.
+        self.gain = if self.last.is_empty() { gain } else { self.gain + (gain - self.gain) * 0.2 };
+        input.iter_mut().for_each(|v| *v = (*v * self.gain / 255.0).min(1.0));
         // The model wants red first; the frame has blue first.
         let (blue, rest) = input.split_at_mut(WIDTH * HEIGHT);
         blue.swap_with_slice(&mut rest[WIDTH * HEIGHT..]);
@@ -54,6 +64,36 @@ impl Segmenter {
         }
         Ok(self.last.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0) as u8).collect())
     }
+}
+
+/// The outline, with a plain head and shoulders added if it has lost someone whose face is in plain
+/// sight. A rough edge is better than vanishing from your own picture.
+pub fn with_head<'a>(mask: &'a Mask, seen: Option<&Sighting>) -> Cow<'a, Mask> {
+    let (w, h, bytes) = mask;
+    let Some(seen) = seen else { return Cow::Borrowed(mask) };
+    let at = |[x, y]: [f32; 2]| {
+        let place = |v: f32, size: u32| ((v * size as f32) as i64).clamp(0, i64::from(size) - 1) as usize;
+        u32::from(bytes[place(y, *h) * *w as usize + place(x, *w)])
+    };
+    if seen.points.iter().map(|p| at(*p)).sum::<u32>() > 5 * 110 {
+        return Cow::Borrowed(mask);
+    }
+    let f = seen.face;
+    let middle = [f.x + f.w / 2.0, f.y + f.h * 0.42];
+    // A little more than the face for the hair, then shoulders from under the chin down.
+    let shapes = [
+        (middle, [f.w * 0.68, f.h * 0.72]),
+        ([middle[0], f.y + f.h * 2.35], [f.w * 1.5, f.h * 1.3]),
+    ];
+    let mut out = mask.clone();
+    for (i, v) in out.2.iter_mut().enumerate() {
+        let (x, y) = ((i as u32 % w) as f32 / *w as f32, (i as u32 / w) as f32 / *h as f32);
+        for ([cx, cy], [rx, ry]) in shapes {
+            let far = ((x - cx) / rx).hypot((y - cy) / ry);
+            *v = (*v).max(((1.0 - far) * 1500.0).clamp(0.0, 255.0) as u8);
+        }
+    }
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -82,6 +122,35 @@ mod tests {
         let mask = Segmenter::new().unwrap().person(&frame).unwrap();
         let share = mask.iter().filter(|v| **v > 127).count() as f32 / mask.len() as f32;
         assert!(share < 0.02, "{share} of a wall was taken for a person");
+    }
+
+    #[test]
+    fn a_dark_room_does_not_hide_the_person() {
+        let (_, _, truth) = demo::person();
+        let mut frame = demo::frame(1);
+        let mut seed = 7_u32;
+        for v in &mut frame.data {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *v = (f32::from(*v) * 0.03 + (seed >> 24) as f32 / 32.0 - 4.0).clamp(0.0, 255.0) as u8;
+        }
+        let mask = Segmenter::new().unwrap().person(&frame).unwrap();
+        let person = truth.iter().filter(|v| **v > 127).count() as f32;
+        let found = mask.iter().zip(&truth).filter(|(a, b)| **a > 127 && **b > 127).count() as f32;
+        assert!(found / person > 0.9, "only {} of the person is left", found / person);
+    }
+
+    #[test]
+    fn a_face_is_never_part_of_the_background() {
+        let seen = demo::sighting();
+        let lost = (WIDTH as u32, HEIGHT as u32, vec![0; WIDTH * HEIGHT]);
+        let mask = with_head(&lost, Some(&seen));
+        let at = |x: usize, y: usize| mask.2[y / 5 * WIDTH + x / 5];
+        assert!(at(640, 385) == 255 && at(575, 300) == 255 && at(640, 700) == 255);
+        assert!(at(60, 60) == 0 && at(1200, 300) == 0);
+        assert!(matches!(with_head(&lost, None), Cow::Borrowed(_)), "nobody there means nobody shown");
+        assert!(matches!(with_head(&demo::person(), Some(&seen)), Cow::Borrowed(_)), "a good outline is kept");
     }
 
     #[test]

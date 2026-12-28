@@ -63,6 +63,22 @@ pub struct Sighting {
 }
 
 impl Sighting {
+    /// Part of the way to another sighting.
+    pub fn towards(&self, to: &Self, t: f32) -> Self {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        let place = |a: [f32; 2], b: [f32; 2]| [mix(a[0], b[0]), mix(a[1], b[1])];
+        let (f, g) = (self.face, to.face);
+        Self {
+            face: FaceBox { x: mix(f.x, g.x), y: mix(f.y, g.y), w: mix(f.w, g.w), h: mix(f.h, g.h) },
+            points: std::array::from_fn(|i| place(self.points[i], to.points[i])),
+            skin: std::array::from_fn(|i| mix(self.skin[i], to.skin[i])),
+            map: match (self.map, to.map) {
+                (Some(a), Some(b)) => Some(std::array::from_fn(|i| place(a[i], b[i]))),
+                (_, b) => b,
+            },
+        }
+    }
+
     /// From a face found in pixels of this frame.
     pub fn new(frame: &Frame, found: Found, map: Option<Map>) -> Self {
         let (w, h) = (frame.width, frame.height);
