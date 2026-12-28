@@ -15,6 +15,8 @@ pub struct Segmenter {
     last: Vec<f32>,
     /// How much brighter the model gets the picture.
     gain: f32,
+    /// And how much its shadows are opened up: 1 is not at all.
+    bend: f32,
 }
 
 impl Segmenter {
@@ -24,7 +26,7 @@ impl Segmenter {
         assert_eq!(onnx[..2], [8, 10], "the model file has changed");
         onnx[1] = 8;
         let model = Model::new(&onnx, &[1, 3, HEIGHT as i64, WIDTH as i64], &["alphas"])?;
-        Ok(Self { model, last: Vec::new(), gain: 1.0 })
+        Ok(Self { model, last: Vec::new(), gain: 1.0, bend: 1.0 })
     }
 
     /// Forgets the last outline, so an old one is not eased into a new scene.
@@ -40,9 +42,19 @@ impl Segmenter {
         let mut sorted = input.clone();
         let bright = *sorted.select_nth_unstable_by(input.len() * 98 / 100, f32::total_cmp).1;
         let gain = (204.0 / bright.max(1.0)).clamp(1.0, 10.0);
+        // With only the shadows dark, it finds the face and loses the body below it.
+        let usual = *sorted.select_nth_unstable_by(input.len() / 2, f32::total_cmp).1;
+        let bend = 0.42_f32.ln() / (usual * gain / 255.0).clamp(0.02, 0.98).ln();
         // Changed gently, except at the start, so the outline does not flicker with the light.
-        self.gain = if self.last.is_empty() { gain } else { self.gain + (gain - self.gain) * 0.2 };
-        input.iter_mut().for_each(|v| *v = (*v * self.gain / 255.0).min(1.0));
+        let ease = if self.last.is_empty() { 1.0 } else { 0.2 };
+        self.gain += (gain - self.gain) * ease;
+        self.bend += (bend.clamp(0.33, 1.0) - self.bend) * ease;
+        // Looking it up is far quicker than working it out for every pixel.
+        let curve: [f32; 256] = std::array::from_fn(|v| (v as f32 * self.gain / 255.0).min(1.0).powf(self.bend));
+        input.iter_mut().for_each(|v| {
+            let low = (*v as usize).min(254);
+            *v = curve[low] + (curve[low + 1] - curve[low]) * (*v - low as f32);
+        });
         // The model wants red first; the frame has blue first.
         let (blue, rest) = input.split_at_mut(WIDTH * HEIGHT);
         blue.swap_with_slice(&mut rest[WIDTH * HEIGHT..]);
@@ -75,20 +87,26 @@ pub fn with_head<'a>(mask: &'a Mask, seen: Option<&Sighting>) -> Cow<'a, Mask> {
         let place = |v: f32, size: u32| ((v * size as f32) as i64).clamp(0, i64::from(size) - 1) as usize;
         u32::from(bytes[place(y, *h) * *w as usize + place(x, *w)])
     };
-    if seen.points.iter().map(|p| at(*p)).sum::<u32>() > 5 * 110 {
-        return Cow::Borrowed(mask);
-    }
     let f = seen.face;
     let middle = [f.x + f.w / 2.0, f.y + f.h * 0.42];
     // A little more than the face for the hair, then shoulders from under the chin down.
-    let shapes = [
-        (middle, [f.w * 0.68, f.h * 0.72]),
-        ([middle[0], f.y + f.h * 2.35], [f.w * 1.5, f.h * 1.3]),
-    ];
+    let head = (middle, [f.w * 0.68, f.h * 0.72]);
+    let shoulders = ([middle[0], f.y + f.h * 2.35], [f.w * 1.5, f.h * 1.3]);
+    let chest = [-0.5, 0.0, 0.5].map(|x| [middle[0] + f.w * x, (f.y + f.h * 1.65).min(0.99)]);
+    let mut shapes = Vec::new();
+    if seen.points.iter().map(|p| at(*p)).sum::<u32>() <= 5 * 110 {
+        shapes.push(head);
+    }
+    if chest.iter().map(|p| at(*p)).sum::<u32>() <= 3 * 90 {
+        shapes.push(shoulders);
+    }
+    if shapes.is_empty() {
+        return Cow::Borrowed(mask);
+    }
     let mut out = mask.clone();
     for (i, v) in out.2.iter_mut().enumerate() {
         let (x, y) = ((i as u32 % w) as f32 / *w as f32, (i as u32 / w) as f32 / *h as f32);
-        for ([cx, cy], [rx, ry]) in shapes {
+        for ([cx, cy], [rx, ry]) in &shapes {
             let far = ((x - cx) / rx).hypot((y - cy) / ry);
             *v = (*v).max(((1.0 - far) * 1500.0).clamp(0.0, 255.0) as u8);
         }
@@ -149,6 +167,11 @@ mod tests {
         let at = |x: usize, y: usize| mask.2[y / 5 * WIDTH + x / 5];
         assert!(at(640, 385) == 255 && at(575, 300) == 255 && at(640, 700) == 255);
         assert!(at(60, 60) == 0 && at(1200, 300) == 0);
+        // Only the body is lost: a head must not float.
+        let mut floating = demo::person();
+        floating.2.iter_mut().skip(HEIGHT * 7 / 10 * WIDTH).for_each(|v| *v = 0);
+        let mask = with_head(&floating, Some(&seen));
+        assert!(mask.2[700 / 5 * WIDTH + 640 / 5] == 255 && mask.2[60 / 5 * WIDTH + 60 / 5] == 0);
         assert!(matches!(with_head(&lost, None), Cow::Borrowed(_)), "nobody there means nobody shown");
         assert!(matches!(with_head(&demo::person(), Some(&seen)), Cow::Borrowed(_)), "a good outline is kept");
     }

@@ -1,7 +1,7 @@
 //! Everything on the right of the window: looks, sliders, camera and settings.
 
 use crate::app::{App, BUILT_IN, Tab};
-use crate::camera::{Camera, Command, Control, Frame, SMOOTH_EXPOSURE, contrast};
+use crate::camera::{Camera, Command, Control, Frame, SMOOTH, SMOOTH_EXPOSURE, contrast};
 use crate::filter::Back;
 use crate::record::Progress;
 use crate::settings;
@@ -390,7 +390,7 @@ impl App {
         }
         let frame = camera.shared.frame.lock().unwrap().clone();
         smooth_motion(ui, &controls, frame.as_deref(), &mut told);
-        for control in &controls {
+        for control in controls.iter().filter(|c| c.name != SMOOTH) {
             camera_control(ui, camera, control, &mut told);
         }
         if !controls.is_empty() && ui.button("Reset camera").clicked() {
@@ -477,6 +477,14 @@ fn swatch(ui: &mut egui::Ui, colour: &mut [f32; 3]) {
 
 /// Auto exposure slows the camera right down in a dim room. This trades some light for 30 fps.
 fn smooth_motion(ui: &mut egui::Ui, controls: &[Control], frame: Option<&Frame>, told: &mut Option<Command>) {
+    if let Some(smooth) = controls.iter().find(|c| c.name == SMOOTH) {
+        let mut on = smooth.value > 0.5;
+        let hint = "Keeps the video at full speed in a dark room. Without it the picture is cleaner there, but it stutters.";
+        if ui.checkbox(&mut on, SMOOTH).on_hover_text(hint).changed() {
+            *told = Some(Command::Value(SMOOTH, f64::from(u8::from(on))));
+        }
+        return;
+    }
     let Some(exposure) = controls.iter().find(|c| c.name == "Exposure" && c.auto.is_some()) else {
         return;
     };

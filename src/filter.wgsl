@@ -9,7 +9,7 @@ struct Settings {
     fix: vec4f,     // eyes, teeth, spots, tan
     nose: vec4f,    // tip x, tip y, brightness of the skin
     back: vec4f,    // 0 as it is, 1 blurred, 2 colour, 3 picture; then blur strength
-    back_colour: vec4f,
+    back_colour: vec4f, // and how much the picture was brightened
     view: vec4f,        // the part that is shown: left, top, size; then how much grain to remove
     light: vec4f,       // red, green and blue times this, then to this power
     makeup: vec4f,      // is there an earlier picture, is there a face map, lipstick, blush
@@ -61,15 +61,17 @@ fn chroma(c: vec3f) -> vec2f {
 fn calm(in: Out) -> @location(0) vec4f {
     let now = textureSampleLevel(src, samp, in.uv, 0.0).rgb;
     if s.makeup.x < 0.5 || s.view.w <= 0.0 { return vec4f(now, 1.0); }
+    // A brightened picture has more grain, in larger clumps.
+    let rough = 1.0 + s.back_colour.w;
     var moved = vec3f(0.0);
     for (var y = -1.0; y <= 1.0; y += 1.0) {
         for (var x = -1.0; x <= 1.0; x += 1.0) {
-            let at = in.uv + vec2f(x, y) * s.texel.xy * 1.5;
+            let at = in.uv + vec2f(x, y) * s.texel.xy * 1.5 * rough;
             moved += textureSampleLevel(src, samp, at, 0.0).rgb - textureSampleLevel(before, samp, at, 0.0).rgb;
         }
     }
     let d = abs(moved) / 9.0;
-    let still = 1.0 - smoothstep(0.016, 0.05, max(d.r, max(d.g, d.b)));
+    let still = 1.0 - smoothstep(0.016 * rough, 0.05 * rough, max(d.r, max(d.g, d.b)));
     let was = textureSampleLevel(before, samp, in.uv, 0.0).rgb;
     return vec4f(mix(now, was, still * s.view.w * 0.85), 1.0);
 }

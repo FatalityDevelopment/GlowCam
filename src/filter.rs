@@ -61,11 +61,13 @@ pub struct Scene {
     pub light: Light,
     /// The part to show: left, top and size.
     pub view: [f32; 3],
+    /// How much the picture was brightened on arrival, 0 to 1. Its grain grew with it.
+    pub lifted: f32,
 }
 
 impl Scene {
     pub fn whole(face: Option<Sighting>, presence: f32) -> Self {
-        Self { face, presence, light: Light::default(), view: [0.0, 0.0, 1.0] }
+        Self { face, presence, light: Light::default(), view: [0.0, 0.0, 1.0], lifted: 0.0 }
     }
 }
 
@@ -224,9 +226,9 @@ impl Look {
             p[2][0], p[2][1], skin[2], 0.0,
             // Not tied to `on`: switching the filters off must not show the room.
             self.back as u8 as f32, self.back_blur, 0.0, 0.0,
-            r, g, b, 0.0,
+            r, g, b, scene.lifted,
             // Neither is this: it is about what is in the picture, not how it looks.
-            scene.view[0], scene.view[1], scene.view[2], self.grain * k,
+            scene.view[0], scene.view[1], scene.view[2], if self.grain > 0.0 { self.grain.max(scene.lifted * 0.9) } else { 0.0 } * k,
             light.gain[0], light.gain[1], light.gain[2], light.gamma,
             flag(has_before), if map.is_some() { presence } else { 0.0 }, self.lips * k, self.blush * k,
             lip[0], lip[1], lip[2], self.big_eyes * k,

@@ -3,6 +3,7 @@
 
 use crate::detect::Detector;
 use crate::face::{Found, Sighting};
+use crate::lift::Lift;
 use crate::mesh::Mapper;
 use crate::segment::{self, Segmenter};
 use crate::settings::{Controls, Kept};
@@ -13,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Devices::Enumeration::{DeviceClass, DeviceInformation};
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{IPropertyValue, IReference, TypedEventHandler};
 use windows::Graphics::Imaging::{BitmapBufferAccessMode, SoftwareBitmap};
 use windows::Media::Capture::Frames::{
     MediaFrameReader, MediaFrameReaderAcquisitionMode, MediaFrameReaderStartStatus, MediaFrameSource,
@@ -22,10 +23,10 @@ use windows::Media::Capture::Frames::{
 use windows::Media::Capture::{
     MediaCapture, MediaCaptureInitializationSettings, MediaCaptureMemoryPreference, StreamingCaptureMode,
 };
-use windows::Media::Devices::{MediaDeviceControl, VideoDeviceController};
+use windows::Media::Devices::{MediaDeviceControl, VideoDeviceController, VideoDeviceControllerGetDevicePropertyStatus};
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
 use windows::Win32::System::WinRT::IMemoryBufferByteAccess;
-use windows::core::{HSTRING, Interface, Result};
+use windows::core::{Array, HSTRING, Interface, Result};
 
 const E_ACCESSDENIED: i32 = 0x8007_0005_u32 as i32;
 
@@ -90,7 +91,10 @@ pub struct Cutout {
     pub mask: Arc<Mask>,
 }
 
-/// Exposure is in powers of two of a second: this is 1/32 s, the longest that still gives 30 fps.
+/// The control that keeps the video at full speed in the dark.
+pub const SMOOTH: &str = "Smooth motion";
+
+/// For webcams without that. Exposure is in powers of two of a second: this is 1/32 s, the longest that still gives 30 fps.
 pub const SMOOTH_EXPOSURE: f64 = -5.0;
 
 #[derive(Clone, Debug)]
@@ -124,10 +128,13 @@ pub struct Shared {
     pub frame: Mutex<Option<Arc<Frame>>>,
     /// Where the face was in the last few pictures, by the picture's number.
     pub sightings: Mutex<VecDeque<(u64, Option<Sighting>)>>,
-    /// Makeup has to sit exactly on the face, so while there is any, pictures wait for their own
-    /// sighting. This is the newest that has one.
+    /// Makeup has to sit exactly on the face, so while there is any, pictures wait until it is known
+    /// where the face was in them.
     pub want_exact: AtomicBool,
-    pub checked: Mutex<Option<Arc<Frame>>>,
+    /// The last few pictures, newest at the back.
+    pub recent: Mutex<VecDeque<Arc<Frame>>>,
+    /// Set for each new picture. Drawing keeps to this beat, however unevenly the finders finish.
+    pub tick: AtomicBool,
     pub controls: Mutex<Vec<Control>>,
     pub status: Mutex<String>,
     pub frames: AtomicU64,
@@ -139,6 +146,8 @@ pub struct Shared {
     pub tracker_broken: AtomicBool,
     /// Outlines are only worked out while a background or a tan is chosen.
     pub want_cutout: AtomicBool,
+    /// How much the pictures are brightened, in percent.
+    pub lifted: AtomicU64,
     /// Whether each picture has to wait for its own outline.
     pub want_background: AtomicBool,
     /// The last few, newest at the back.
@@ -154,6 +163,9 @@ pub struct Shared {
 
 /// How many outlines are kept, so that a slow face finder still finds its picture among them.
 const KEPT: usize = 8;
+
+/// How many pictures a finder may be behind before the video goes on without it.
+const MOST_BEHIND: u64 = 9;
 
 /// What a look needs of the camera.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -180,34 +192,52 @@ impl Shared {
         self.want_exact.store(needs.exact, Ordering::Relaxed);
     }
 
-    /// The newest picture that has everything it needs. Outlines and faces are found side by side and
-    /// not equally fast, so they are matched by the number of the picture they were found in.
-    pub fn newest(&self, needs: Needs) -> Option<Ready> {
+    /// The next picture to draw after number `last`, if one is ready.
+    ///
+    /// Finding faces and outlines is slow, so not every picture is looked at. Those in between are
+    /// drawn as well: they wait for the next one that was, and what is in them is worked out from the
+    /// two around them. That keeps the video at full speed for half the work.
+    pub fn newest(&self, needs: Needs, last: u64) -> Option<Ready> {
+        let recent = self.recent.lock().unwrap();
+        let newest = recent.back()?.seq;
         let sightings = self.sightings.lock().unwrap();
-        let checked = sightings.back().map_or(0, |(seq, _)| *seq);
-        let cutouts = if needs.background || needs.outline {
-            self.cutouts.lock().unwrap().iter().rev().cloned().collect()
-        } else {
-            Vec::new()
-        };
-        let mask = cutouts.first().map(|c| c.mask.clone());
-        if needs.background {
-            if let Some(last) = cutouts.first() {
-                // If none of them has its face yet, the face finder has stopped. That must not hold up
-                // the picture.
-                let found = cutouts.iter().find(|c| !needs.exact || c.frame.seq <= checked).unwrap_or(last);
-                let seen = at(&sightings, found.frame.seq);
-                return Some(Ready { frame: found.frame.clone(), mask: Some(found.mask.clone()), seen });
-            }
-        }
+        let cutouts = self.cutouts.lock().unwrap();
+        // A finder that is far behind has stopped or not started, and must not hold up the picture.
+        let alive = |seq: &u64| seq + MOST_BEHIND >= newest;
+        let step = |a: Option<u64>, b: u64| a.map_or(1, |a| (b - a).min(4));
+        let (mut limit, mut spare) = (newest, 0);
         if needs.exact {
-            if let Some(frame) = self.checked.lock().unwrap().clone() {
-                let seen = at(&sightings, frame.seq);
-                return Some(Ready { frame, mask, seen });
+            let mut found = sightings.iter().rev().map(|s| s.0);
+            if let Some(seq) = found.next().filter(alive) {
+                (limit, spare) = (seq, step(found.next(), seq));
             }
         }
-        let frame = self.frame.lock().unwrap().clone()?;
-        Some(Ready { frame, mask, seen: sightings.back().and_then(|s| s.1) })
+        if needs.background {
+            let mut found = cutouts.iter().rev().map(|c| c.frame.seq);
+            if let Some(seq) = found.next().filter(alive) {
+                (limit, spare) = (limit.min(seq), spare.max(step(found.next(), seq)));
+            }
+        }
+        // Where several wait, they are drawn one by one, unless it is falling behind.
+        let frame = recent.iter().find(|f| f.seq > last && f.seq + spare >= limit && f.seq <= limit)?.clone();
+        let seen = if needs.exact || needs.background { at(&sightings, frame.seq) } else { sightings.back().and_then(|s| s.1) };
+        let mask = if needs.background {
+            outline_at(&cutouts, frame.seq)
+        } else {
+            cutouts.back().filter(|_| needs.outline).map(|c| c.mask.clone())
+        };
+        Some(Ready { frame, mask, seen })
+    }
+
+    /// Takes in a new picture from the camera.
+    fn arrived(&self, frame: Arc<Frame>) {
+        *self.frame.lock().unwrap() = Some(frame.clone());
+        let mut recent = self.recent.lock().unwrap();
+        recent.push_back(frame);
+        if recent.len() > MOST_BEHIND as usize {
+            recent.pop_front();
+        }
+        self.tick.store(true, Ordering::Relaxed);
     }
 
     fn saw(&self, seq: u64, sighting: Option<Sighting>) {
@@ -320,39 +350,49 @@ fn run(
     }
 
     let (face_tx, face_rx) = sync_channel(1);
-    let (face_state, face_done) = (shared.clone(), on_frame.clone());
+    let face_state = shared.clone();
     let faces = std::thread::Builder::new()
         .name("faces".into())
-        .spawn(move || track_faces(&face_state, &face_rx, &*face_done))
+        .spawn(move || track_faces(&face_state, &face_rx))
         .expect("a thread");
 
     let (cut_tx, cut_rx) = sync_channel(1);
-    let (cut_state, cut_done) = (shared.clone(), on_frame.clone());
+    let cut_state = shared.clone();
     let cutter = std::thread::Builder::new()
         .name("outline".into())
-        .spawn(move || cut_out(&cut_state, &cut_rx, &*cut_done))
+        .spawn(move || cut_out(&cut_state, &cut_rx))
         .expect("a thread");
 
     let auto_exposure = shared.controls.lock().unwrap().iter().any(|c| c.name == "Exposure" && c.auto.is_some());
     // The controls go back to how the person left them on this camera.
     let kept = kept.get(id);
+    // What was changed without being asked goes back at the end, for other apps.
+    let mut borrowed = Vec::new();
     for control in shared.controls.lock().unwrap().iter() {
         let command = match kept.and_then(|k| k.get(control.name)) {
             Some(Kept::Auto) => Command::Auto(control.name, true),
             Some(Kept::Value(v)) => Command::Value(control.name, v.clamp(control.min, control.max)),
             // A crash may have left it on what Smooth motion had chosen.
             None if control.name == "Exposure" && control.auto.is_some() => Command::Auto(control.name, true),
+            None if [SMOOTH, "Brightness", "Contrast"].contains(&control.name) && control.value != control.default => {
+                borrowed.push(Command::Value(control.name, control.value));
+                Command::Value(control.name, control.default)
+            }
             None => continue,
         };
         apply(&device, &[], &command);
     }
     *shared.controls.lock().unwrap() = read_controls(&device);
-    let watch_speed = !kept.is_some_and(|k| k.contains_key("Exposure"));
-    let result = pump(shared, inbox, &**on_frame, &reader, &ready, &device, &face_tx, &cut_tx, watch_speed);
+    let watch_speed = !kept.is_some_and(|k| k.contains_key("Exposure"))
+        && !shared.controls.lock().unwrap().iter().any(|c| c.name == SMOOTH);
+    let result = pump(shared, inbox, &**on_frame, &reader, &ready, &device, &face_tx, &cut_tx, watch_speed, &mut borrowed);
 
     // Other apps would be left with a dark webcam otherwise.
     if auto_exposure {
         apply(&device, &shared.controls.lock().unwrap(), &Command::Auto("Exposure", true));
+    }
+    for command in &borrowed {
+        apply(&device, &[], command);
     }
     drop((face_tx, cut_tx));
     let _ = faces.join();
@@ -467,14 +507,17 @@ fn pump(
     faces: &SyncSender<Arc<Frame>>,
     cutter: &SyncSender<Arc<Frame>>,
     watch_speed: bool,
+    borrowed: &mut Vec<Command>,
 ) -> Result<()> {
     go_first();
     let mut last = Instant::now();
     let mut smoother = Smoother::new(watch_speed);
+    let mut lift = Lift::default();
     while !shared.stop.load(Ordering::Relaxed) {
         let mut changed = false;
         for command in inbox.try_iter() {
             changed = true;
+            borrowed.retain(|c| !matches!(c, Command::Value(name, _) if command.sets(name)));
             if command.sets("Exposure") {
                 smoother.step = Step::Off;
             }
@@ -503,9 +546,11 @@ fn pump(
         let time = newest.SystemRelativeTime().and_then(|t| t.Value()).map_or(now, |t| t.duration);
         let time = if (0..5_000_000).contains(&(now - time)) { time } else { now };
         let seq = shared.frames.load(Ordering::Relaxed) + 1;
-        let frame = Arc::new(copy(&bitmap, seq, time)?);
+        let mut frame = copy(&bitmap, seq, time)?;
         last = Instant::now();
-        let exposure = shared.controls.lock().unwrap().iter().find(|c| c.name == "Exposure").cloned();
+        let find = |name| shared.controls.lock().unwrap().iter().find(|c| c.name == name).cloned();
+        let exposure = find("Exposure");
+        let fast = find(SMOOTH).is_some_and(|c| c.value > 0.5) || exposure.as_ref().is_some_and(|e| e.auto == Some(false));
         if let Some(exposure) = exposure {
             let (command, show) = smoother.see(last, &exposure, || contrast(&frame));
             if let Some(command) = command {
@@ -517,26 +562,26 @@ fn pump(
                 continue;
             }
         }
+        if fast {
+            lift.apply(&mut frame);
+        } else {
+            lift.reset();
+        }
+        shared.lifted.store((lift.amount * 100.0) as u64, Ordering::Relaxed);
+        let frame = Arc::new(frame);
         shared.frames.store(seq, Ordering::Relaxed);
-        *shared.frame.lock().unwrap() = Some(frame.clone());
+        shared.arrived(frame.clone());
         shared.status.lock().unwrap().clear();
         // The tracker takes the newest frame when it is free; it never holds up the picture.
         let _ = faces.try_send(frame.clone());
         if shared.want_cutout.load(Ordering::Relaxed) {
             let background = shared.want_background.load(Ordering::Relaxed);
             // A tan is fine with an outline that is a moment old, which saves a lot of work.
-            if background || frame.seq.is_multiple_of(3) {
+            if frame.seq.is_multiple_of(if background { 2 } else { 3 }) {
                 let _ = cutter.try_send(frame);
-            }
-            // Once outlines are coming, each of those asks for the picture to be drawn instead.
-            if background && !shared.cutouts.lock().unwrap().is_empty() {
-                continue;
             }
         } else {
             shared.cutouts.lock().unwrap().clear();
-        }
-        if shared.want_exact.load(Ordering::Relaxed) && shared.checked.lock().unwrap().is_some() {
-            continue;
         }
         on_frame();
     }
@@ -614,7 +659,7 @@ pub fn go_first() {
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
 }
 
-fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>, on_checked: &dyn Fn()) {
+fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>) {
     go_first();
     let mut tracker = match Detector::new() {
         Ok(tracker) => tracker,
@@ -625,19 +670,11 @@ fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>, on_checked: &dyn F
     };
     // Without the face map there is no makeup, but everything else still works.
     let mut mapper = Mapper::new().map_err(|e| shared.note(format!("face map would not start: {e}"))).ok();
-    let done = |frame: Arc<Frame>| {
-        let exact = shared.want_exact.load(Ordering::Relaxed);
-        *shared.checked.lock().unwrap() = Some(frame).filter(|_| exact);
-        if exact {
-            on_checked();
-        }
-    };
     let mut failed = false;
     let (mut skip, mut before, mut checks) = (0, None::<Sighting>, 0_u32);
     while let Ok(frame) = inbox.recv() {
         if skip > 0 {
             skip -= 1;
-            done(frame);
             continue;
         }
         let began = Instant::now();
@@ -655,8 +692,6 @@ fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>, on_checked: &dyn F
                 }
                 failed = true;
                 shared.tracker_broken.store(true, Ordering::Relaxed);
-                shared.checked.lock().unwrap().take();
-                on_checked();
                 continue;
             }
         };
@@ -673,11 +708,11 @@ fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>, on_checked: &dyn F
             (None, None) => true,
             _ => false,
         };
-        // The map takes a while, so it is only made for every picture while makeup has to follow.
-        skip = u32::from(still) + u32::from(!shared.want_exact.load(Ordering::Relaxed));
+        // The map takes a while. Every other picture is plenty, as the ones in between are worked out.
+        let exact = shared.want_exact.load(Ordering::Relaxed);
+        skip = 1 + u32::from(still && !exact);
         before = now;
         shared.saw(frame.seq, now);
-        done(frame);
     }
 }
 
@@ -689,9 +724,30 @@ fn at(sightings: &VecDeque<(u64, Option<Sighting>)>, seq: u64) -> Option<Sightin
     let (next, b) = &sightings[after];
     let Some((was, a)) = after.checked_sub(1).map(|i| &sightings[i]) else { return *b };
     match (a, b) {
-        (Some(a), Some(b)) if *next > seq => Some(a.towards(b, (seq - was) as f32 / (next - was) as f32)),
+        (Some(a), Some(b)) if *next > seq => {
+            let part = |from: u64, to: u64| (seq - from) as f32 / (to - from) as f32;
+            let straight = a.towards(b, part(*was, *next));
+            // A head rarely moves in a straight line, so the one before those bends it into a curve.
+            match after.checked_sub(2).map(|i| &sightings[i]) {
+                Some((first, Some(z))) if first + 12 > seq => {
+                    Some(z.towards(a, part(*first, *was)).towards(&straight, part(*first, *next)))
+                }
+                _ => Some(straight),
+            }
+        }
         _ => *b,
     }
+}
+
+/// The outline in picture `seq`, halfway between its neighbours if it was not looked at itself.
+fn outline_at(cutouts: &VecDeque<Cutout>, seq: u64) -> Option<Arc<Mask>> {
+    let after = cutouts.iter().position(|c| c.frame.seq >= seq);
+    let Some(after) = after else { return cutouts.back().map(|c| c.mask.clone()) };
+    let b = &cutouts[after];
+    let a = after.checked_sub(1).map(|i| &cutouts[i]).filter(|a| b.frame.seq > seq && a.frame.seq + 4 > seq);
+    let Some(a) = a else { return Some(b.mask.clone()) };
+    let half = |(a, b): (&u8, &u8)| a.midpoint(*b);
+    Some(Arc::new((b.mask.0, b.mask.1, a.mask.2.iter().zip(&b.mask.2).map(half).collect())))
 }
 
 type Seen = Option<(Found, Option<crate::mesh::Map>)>;
@@ -718,7 +774,7 @@ fn furthest(a: &Sighting, b: &Sighting) -> f32 {
     }
 }
 
-fn cut_out(shared: &Shared, inbox: &Receiver<Arc<Frame>>, on_cutout: &dyn Fn()) {
+fn cut_out(shared: &Shared, inbox: &Receiver<Arc<Frame>>) {
     go_first();
     let fail = |e: String| {
         if !shared.cutout_broken.swap(true, Ordering::Relaxed) {
@@ -747,8 +803,6 @@ fn cut_out(shared: &Shared, inbox: &Receiver<Arc<Frame>>, on_cutout: &dyn Fn()) 
                 if cutouts.len() > KEPT {
                     cutouts.pop_front();
                 }
-                drop(cutouts);
-                on_cutout();
             }
             Err(e) => fail(e.to_string()),
         }
@@ -772,7 +826,45 @@ const CONTROLS: [(&str, Getter); 10] = [
 
 /// Only what this camera really supports.
 fn read_controls(device: &VideoDeviceController) -> Vec<Control> {
-    CONTROLS.iter().filter_map(|(name, get)| read_control(name, &get(device).ok()?).ok()?).collect()
+    let mut controls: Vec<Control> =
+        CONTROLS.iter().filter_map(|(name, get)| read_control(name, &get(device).ok()?).ok()?).collect();
+    if let Some(on) = smooth(device) {
+        let value = f64::from(u8::from(on));
+        controls.push(Control { name: SMOOTH, min: 0.0, max: 1.0, step: 1.0, default: 1.0, value, auto: None });
+    }
+    controls
+}
+
+/// Most webcams have a switch that Windows gives no name to: whether automatic exposure may slow the
+/// video down to gather light. This asks for it the way drivers do, as a KSPROPERTY of
+/// PROPSETID_VIDCAP_CAMERACONTROL called KSPROPERTY_CAMERACONTROL_AUTO_EXPOSURE_PRIORITY.
+fn priority(flags: u8) -> [u8; 24] {
+    let mut key = [0; 24];
+    key[..16].copy_from_slice(&[
+        0x70, 0x33, 0xE1, 0xC6, 0xAC, 0x30, 0xD0, 0x11, 0xA1, 0x8C, 0x00, 0xA0, 0xC9, 0x11, 0x89, 0x56,
+    ]);
+    (key[16], key[20]) = (19, flags);
+    key
+}
+
+/// Whether the video keeps its speed in the dark, or None if the webcam has no such switch.
+fn smooth(device: &VideoDeviceController) -> Option<bool> {
+    let size: IReference<u32> = 64_u32.into();
+    let result = device.GetDevicePropertyByExtendedId(&priority(1), &size).ok()?;
+    if result.Status().ok()? != VideoDeviceControllerGetDevicePropertyStatus::Success {
+        return None;
+    }
+    let mut bytes = Array::<u8>::new();
+    result.Value().ok()?.cast::<IPropertyValue>().ok()?.GetUInt8Array(&mut bytes).ok()?;
+    bytes.get(24).map(|slows| *slows == 0)
+}
+
+fn set_smooth(device: &VideoDeviceController, on: bool) {
+    // The value goes after a copy of the key. Shorter than this is refused.
+    let mut data = [0; 64];
+    data[..24].copy_from_slice(&priority(2));
+    (data[24], data[28]) = (u8::from(!on), 2);
+    let _ = device.SetDevicePropertyByExtendedId(&priority(2), &data);
 }
 
 fn read_control(name: &'static str, control: &MediaDeviceControl) -> Result<Option<Control>> {
@@ -798,6 +890,7 @@ fn read_control(name: &'static str, control: &MediaDeviceControl) -> Result<Opti
 fn apply(device: &VideoDeviceController, controls: &[Control], command: &Command) {
     let find = |name| CONTROLS.iter().find(|(n, _)| *n == name).and_then(|(_, get)| get(device).ok());
     match command {
+        Command::Value(SMOOTH, value) => set_smooth(device, *value > 0.5),
         Command::Value(name, value) => {
             if let Some(c) = find(*name) {
                 let _ = c.TrySetAuto(false);
@@ -811,6 +904,9 @@ fn apply(device: &VideoDeviceController, controls: &[Control], command: &Command
         }
         Command::Reset => {
             for control in controls {
+                if control.name == SMOOTH {
+                    set_smooth(device, true);
+                }
                 if let Some(c) = find(control.name) {
                     let _ = c.TrySetValue(control.default);
                     if control.auto.is_some() {
@@ -886,23 +982,25 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_outline_only_holds_up_a_background() {
+    fn every_picture_is_drawn_once_what_it_needs_is_there() {
         let shared = Shared::default();
         let frame = |seq| Arc::new(Frame { width: 1, height: 1, data: vec![0; 4], seq, time: 0 });
-        *shared.frame.lock().unwrap() = Some(frame(9));
-        *shared.checked.lock().unwrap() = Some(frame(8));
-        shared.cutouts.lock().unwrap().extend([2, 5].map(|seq| Cutout { frame: frame(seq), mask: Arc::new((1, 1, vec![255])) }));
-        shared.saw(4, None);
-        let drawn = |background, outline, exact| {
-            let ready = shared.newest(Needs { background, outline, exact }).unwrap();
-            (ready.frame.seq, ready.mask.is_some())
+        let cut = |seq, v| Cutout { frame: frame(seq), mask: Arc::new((1, 1, vec![v])) };
+        (1..=9).for_each(|seq| shared.arrived(frame(seq)));
+        let drawn = |background, outline, exact, last| {
+            shared.newest(Needs { background, outline, exact }, last).map(|r| (r.frame.seq, r.mask.map(|m| m.2[0])))
         };
-        assert_eq!(drawn(false, true, false), (9, true), "a tan uses the newest picture");
-        assert_eq!(drawn(false, true, true), (8, true), "and so does a tan with makeup");
-        assert_eq!(drawn(true, false, false), (5, true));
-        assert_eq!(drawn(true, true, true), (2, true), "waits for the face of picture 5");
-        shared.cutouts.lock().unwrap().drain(..1);
-        assert_eq!(drawn(true, true, true).0, 5, "but not for a face finder that has stopped");
+        assert_eq!(drawn(true, true, true, 0), Some((9, None)), "nothing to wait for yet");
+        shared.cutouts.lock().unwrap().extend([cut(4, 100), cut(6, 200)]);
+        [3, 5, 7].into_iter().for_each(|seq| shared.saw(seq, None));
+        assert_eq!(drawn(false, true, false, 8), Some((9, Some(200))), "a tan uses the newest picture");
+        assert_eq!(drawn(false, false, true, 5), Some((6, None)), "the one in between is not left out");
+        assert_eq!(drawn(false, false, true, 6), Some((7, None)));
+        assert_eq!(drawn(false, false, true, 7), None, "its face is not known yet");
+        assert_eq!(drawn(true, false, true, 4), Some((5, Some(150))), "halfway between two outlines");
+        assert_eq!(drawn(true, false, true, 6), None, "7 has a face but no outline");
+        (10..=20).for_each(|seq| shared.arrived(frame(seq)));
+        assert_eq!(drawn(true, false, true, 6).map(|d| d.0), Some(20), "finders that stopped are not waited for");
     }
 
     #[test]
@@ -916,8 +1014,8 @@ mod tests {
             let ((faces, face_inbox), (cutter, cut_inbox)) = (sync_channel(1), sync_channel(1));
             let (one, two) = (shared.clone(), shared.clone());
             let threads = [
-                std::thread::spawn(move || track_faces(&one, &face_inbox, &|| {})),
-                std::thread::spawn(move || cut_out(&two, &cut_inbox, &|| {})),
+                std::thread::spawn(move || track_faces(&one, &face_inbox)),
+                std::thread::spawn(move || cut_out(&two, &cut_inbox)),
             ];
             let (mut last, mut off) = (0, Vec::new());
             // The models take a moment to load.
@@ -925,16 +1023,19 @@ mod tests {
             while next < frames.len() {
                 if began.elapsed() > Duration::from_millis(1200) + Duration::from_millis(33) * next as u32 {
                     let _ = faces.try_send(frames[next].clone());
-                    if cutout {
+                    if cutout && next % 2 == 0 {
                         let _ = cutter.try_send(frames[next].clone());
                     }
-                    *shared.frame.lock().unwrap() = Some(frames[next].clone());
+                    shared.arrived(frames[next].clone());
                     next += 1;
                 }
                 std::thread::sleep(Duration::from_millis(2));
-                let Some(Ready { frame, seen, .. }) = shared.newest(needs) else { continue };
-                if frame.seq != last && next > 15 {
-                    last = frame.seq;
+                if !shared.tick.swap(false, Ordering::Relaxed) {
+                    continue;
+                }
+                let Some(Ready { frame, seen, .. }) = shared.newest(needs, last) else { continue };
+                last = frame.seq;
+                if next > 15 {
                     if let Some(map) = seen.and_then(|s| s.map) {
                         // The bridge of the nose, which is in the middle of the drawn face.
                         off.push((map[168][0] * 1280.0 - 640.0 - push(frame.seq) as f32).abs());
@@ -946,7 +1047,7 @@ mod tests {
             off.sort_by(f32::total_cmp);
             let (usual, worst) = (off[off.len() / 2], off[off.len() * 95 / 100]);
             println!("cutout {cutout}: {} pictures, off by {usual:.1} px, worst {worst:.1}", off.len());
-            assert!(off.len() > 20 && worst < 8.0, "makeup is {worst} px off the face");
+            assert!(off.len() > 45 && worst < 8.0, "makeup is {worst} px off the face");
         }
     }
 }

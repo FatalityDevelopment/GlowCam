@@ -151,7 +151,9 @@ impl Mapper {
     }
 
     fn map(&mut self, frame: &Frame, square: Square) -> Result<Option<Map>> {
-        let out = self.model.run(&square.cut(frame))?;
+        let mut input = square.cut(frame);
+        crate::lift::face(&mut input, SIZE);
+        let out = self.model.run(&input)?;
         let sure = 1.0 / (1.0 + (-out[1][0]).exp());
         if sure < 0.5 || out[0].len() < POINTS * 3 {
             self.last = None;
@@ -208,6 +210,26 @@ mod tests {
         for (point, [x, y]) in [(468, [575.0, 300.0]), (473, [705.0, 300.0]), (13, [640.0, 452.0])] {
             let [mx, my] = map[point];
             assert!((mx - x).hypot(my - y) < 25.0, "point {point} is at {mx},{my} but belongs at {x},{y}");
+        }
+    }
+
+    #[test]
+    fn holds_on_to_a_face_in_the_dark() {
+        let mut mapper = Mapper::new().unwrap();
+        let found = Found { face: FaceBox { x: 490.0, y: 205.0, w: 300.0, h: 350.0 }, points: demo::POINTS };
+        mapper.start(&demo::frame(1), &found).unwrap().expect("a face");
+        let mut seed = 7_u32;
+        for _ in 0..5 {
+            let mut frame = demo::frame(1);
+            for v in &mut frame.data {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                *v = (f32::from(*v) * 0.1 + (seed >> 24) as f32 / 8.0 - 16.0).clamp(0.0, 255.0) as u8;
+            }
+            let map = mapper.follow(&frame).unwrap().expect("still a face");
+            let [x, y] = map[468];
+            assert!((x - 575.0).hypot(y - 300.0) < 30.0, "the eye is at {x},{y}");
         }
     }
 

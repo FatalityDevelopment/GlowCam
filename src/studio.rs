@@ -235,10 +235,10 @@ impl Work {
         let Some(camera) = &self.camera else { return false };
         let needs = self.look.needs();
         camera.need(needs);
-        let Some(Ready { frame, mask, seen }) = camera.newest(needs) else { return false };
-        if frame.seq <= self.last_seq {
+        if !camera.tick.swap(false, Ordering::Relaxed) {
             return false;
         }
+        let Some(Ready { frame, mask, seen }) = camera.newest(needs, self.last_seq) else { return false };
         match mask {
             Some(mask) => {
                 let mask = segment::with_head(&mask, seen.as_ref());
@@ -275,7 +275,8 @@ impl Work {
         let (face, presence) =
             if self.demo.is_some() { (self.demo, 1.0) } else { (self.steady.face(), self.steady.presence) };
         let (device, queue) = (&self.device, &self.queue);
-        let scene = Scene { face, presence, light: self.light, view: self.framing.view() };
+        let lifted = self.camera.as_ref().map_or(0.0, |c| c.lifted.load(Ordering::Relaxed) as f32 / 100.0);
+        let scene = Scene { face, presence, light: self.light, view: self.framing.view(), lifted };
         let viewer = self.viewer.find().filter(|_| fresh);
         let recorder = self.recorder.as_ref().filter(|_| fresh);
         let photo = if fresh { self.photo.take() } else { None };
