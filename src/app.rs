@@ -1,6 +1,7 @@
 //! The window's lifecycle: the camera, photos and recordings, and what is remembered between runs.
 
 use crate::camera::{Camera, Command};
+use crate::errand::Errand;
 use crate::filter::{Back, Look};
 use crate::mcp;
 use crate::record;
@@ -57,7 +58,7 @@ pub enum Tab {
 pub struct App {
     pub ctx: egui::Context,
     render: egui_wgpu::RenderState,
-    studio: Studio,
+    pub studio: Studio,
     picture: Option<egui::TextureId>,
     /// Which of the studio's textures that is.
     texture: u64,
@@ -98,6 +99,8 @@ pub struct App {
     needed: Instant,
     /// What AI agents ask for.
     pub calls: Option<Receiver<Call>>,
+    /// Those that wait for a photo or a recording, and since when.
+    pub errands: Vec<(Call, Errand, Instant)>,
 }
 
 impl App {
@@ -144,6 +147,7 @@ impl App {
             starts: start,
             needed: Instant::now(),
             calls: None,
+            errands: Vec::new(),
         };
         app.listen();
         cc.egui_ctx.set_theme(egui::Theme::Dark);
@@ -216,6 +220,11 @@ impl App {
         self.photo_due = Some(Instant::now() + Duration::from_secs(wait));
     }
 
+    pub fn give_up_photo(&mut self) {
+        self.photo_due = None;
+        self.studio.ask(Ask::Photo(None));
+    }
+
     pub fn start_or_stop(&mut self) {
         if self.recording().is_some() {
             self.studio.ask(Ask::StopRecording);
@@ -276,7 +285,7 @@ impl App {
                 Some(left) => self.ctx.request_repaint_after(left.min(Duration::from_millis(100))),
                 None => {
                     self.photo_due = None;
-                    self.studio.ask(Ask::Photo(record::new_file(&self.folder(), "jpg")));
+                    self.studio.ask(Ask::Photo(Some(record::new_file(&self.folder(), "jpg"))));
                 }
             }
         }
@@ -403,7 +412,7 @@ impl App {
             }
             return;
         }
-        let busy = self.photo_due.is_some() || self.recording().is_some();
+        let busy = self.photo_due.is_some() || self.recording().is_some() || !self.errands.is_empty();
         if !self.hidden || busy || self.virtual_camera.is_watched() {
             self.needed = Instant::now();
             if self.camera.is_none() {
@@ -444,6 +453,7 @@ impl eframe::App for App {
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.answer();
         self.answer_calls();
+        self.mind_errands();
         self.virtual_camera.tick(self.copies());
         self.mind_the_camera();
         self.update_picture();

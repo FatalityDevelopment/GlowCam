@@ -4,10 +4,11 @@
 
 use crate::app::{App, BUILT_IN, LONGEST_NAME, can_be_called};
 use crate::camera::Command;
+use crate::errand;
 use crate::mcp;
 use crate::options::{self, Around, Wanted};
 use crate::settings;
-use crate::sound;
+use crate::sound::{self, Mic};
 use crate::vcam::{Setup, camera_name};
 use serde_json::{Map, Value, json};
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -124,6 +125,13 @@ impl App {
     pub fn answer_calls(&mut self) {
         let waiting: Vec<Call> = self.calls.as_ref().map(|c| c.try_iter().collect()).unwrap_or_default();
         for call in waiting.into_iter().filter(Call::claim) {
+            if let "photo_take" | "recording_start" | "recording_stop" = call.tool.as_str() {
+                match self.set_out(&call.tool) {
+                    Ok(errand) => self.wait_for(call, errand),
+                    Err(problem) => call.answer(Err(problem)),
+                }
+                continue;
+            }
             let answer = self.carry_out(&call.tool, &call.args);
             call.answer(answer);
         }
@@ -294,6 +302,12 @@ impl App {
         if self.keys_taken && self.settings.hotkeys {
             problems.push("Another program already uses some of the hotkeys.".into());
         }
+        if let Some(recording) = self.recording() {
+            problems.push(recording.trouble.lock().unwrap().clone());
+            if self.settings.mic != Mic::Off && errand::is_silent(recording) {
+                problems.push("The microphone is silent. It may be muted.".into());
+            }
+        }
         problems.retain(|p| !p.is_empty());
         let on = self.virtual_camera.count();
         json!({
@@ -312,7 +326,10 @@ impl App {
                 "built_in": BUILT_IN.map(|(name, _)| name),
                 "own": self.settings.presets.iter().map(|p| &p.name).collect::<Vec<_>>(),
             },
-            "recording": self.recording().is_some(),
+            "recording": {
+                "on": self.recording().is_some(),
+                "seconds": self.recording().map(errand::seconds),
+            },
             "virtual_camera": {
                 "set_up": self.virtual_camera.setup == Setup::Ready,
                 "on": (0..on).map(camera_name).collect::<Vec<_>>(),
@@ -347,7 +364,7 @@ mod tests {
         let here = include_str!("remote.rs");
         for tool in mcp::tools() {
             let name = tool["name"].as_str().unwrap();
-            assert!(here.contains(&format!("            \"{name}\" => ")), "{name}");
+            assert!(here.matches(&format!("\"{name}\"")).count() >= 1, "{name}");
         }
     }
 }

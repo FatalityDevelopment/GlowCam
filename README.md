@@ -28,7 +28,7 @@ The person in the picture is drawn (`docs/portrait.svg`), and GlowCam's filters 
 - **Beside the clock**: it can keep running when closed, with the webcam off until an app uses it, and start with Windows.
 - **Hotkeys in every app**: Ctrl+Alt+1 to 9 for looks, F for filters, B for blur, P for a photo, R to start or stop
   recording.
-- **An MCP server**, so an AI agent can change any setting.
+- **An MCP server**, so an AI agent can change any setting, take photos and record.
 
 ## Build and start
 
@@ -68,6 +68,8 @@ claude mcp add glowcam -- C:\path\to\glowcam.exe mcp
 | `settings_set` | changes one or more settings. If one value is wrong, it says which and changes nothing |
 | `status` | the window, the webcam, its speed and whether a face is found, the looks, recording, the virtual camera, problems |
 | `look_use`, `look_save`, `look_delete` | the looks. A look that is there is only saved over with `replace` |
+| `photo_take` | takes a photo and says where it is saved |
+| `recording_start`, `recording_stop` | records a video, with sound unless `recording.sound` is `off`, and says where it is saved |
 | `camera_reset` | the webcam's controls back to how it came |
 | `camera_refresh` | looks for webcams again |
 
@@ -86,8 +88,11 @@ The settings are in groups:
 Sliders are in percent, as in the window, and colours are `"#RRGGBB"`. Camera controls can be changed while the webcam is
 on, and only those it has.
 
-No tool sees the picture, takes a photo or records: that is left to you, and so is setting up or removing the virtual
-camera, for which Windows asks your permission. GlowCam listens on this PC only (127.0.0.1), and
+Taking a photo or recording turns the webcam on if it is off, so the server tells the agent to do it only when you ask, and
+the icon beside the clock is red while recording. Photos and videos go into your folder: no tool returns the picture
+itself. Setting up or removing the virtual camera is left to you, as Windows asks your permission.
+
+GlowCam listens on this PC only (127.0.0.1), and
 `%APPDATA%\GlowCam\settings.mcp.json` has its port and a token that is new each time it starts. To try the server without a
 webcam, add `--demo` or `--picture` and a file after `mcp`.
 
@@ -140,7 +145,7 @@ to run a test copy that leaves them alone.
 - `src/camera.rs`: the webcam and its controls. `studio.rs` makes the picture, `filter.rs` and `filter.wgsl` on the graphics
   card.
 - `src/detect.rs`, `mesh.rs`, `segment.rs`: finding the face, its parts and the background.
-- `src/record.rs`, `sound.rs`: photos, videos and the microphone.
+- `src/record.rs`, `sound.rs`: photos, videos and the microphone. `errand.rs` has those an agent asked for.
 - `src/options.rs`: every setting by name. `mcp.rs` is the MCP server and `remote.rs` the app's side of it. Tests fail when
   the window or the settings file has something that is not in `options.rs`.
 - `link` is the memory the app shares with the virtual camera, and `vcam` is the camera that Windows loads.

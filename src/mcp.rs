@@ -1,6 +1,7 @@
 //! `glowcam mcp`: the MCP server an AI agent such as Claude Code starts. It speaks MCP on standard
 //! input and output, a line of JSON-RPC at a time, and passes each call on to the GlowCam that is open
-//! (`remote.rs`) over this PC's own loopback address. No tool takes, returns or records a picture.
+//! (`remote.rs`) over this PC's own loopback address. No tool returns a picture: photos and videos
+//! only go into files.
 
 use crate::app::Start;
 use crate::{options, settings};
@@ -20,7 +21,8 @@ const INSTRUCTIONS: &str = "Controls GlowCam, the webcam studio on this PC. Chan
     the apps that use its camera, and are remembered like changes made by hand. Start with settings_list: it has every \
     setting's name, value and range. Sliders are in percent and colours are \"#RRGGBB\". The filters do nothing while \
     look.filters_on is false. Camera controls are there only while the webcam is on, and differ from one webcam to \
-    another. There are no tools for seeing the picture, taking photos or recording: the person does that in GlowCam.";
+    another. photo_take and recording_start film the person and turn the webcam on if it is off, \
+    so use them only when the person asks for it. They save a file and return where it is, not the picture.";
 
 /// Beside the settings, so a copy with settings of its own has its own. A demo never gets in the
 /// way of the real one.
@@ -128,6 +130,29 @@ pub fn tools() -> Vec<Value> {
     let changes = json!({ "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false });
     let deletes = json!({ "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false });
     vec![
+        tool(
+            "photo_take",
+            "Takes a photo with the look and background as they are, turning the webcam on if needed, and returns where it \
+             is saved. Waits three seconds first if recording.photo_timer is on. Only when the person asks for a photo.",
+            json!({}),
+            &[],
+            changes.clone(),
+        ),
+        tool(
+            "recording_start",
+            "Starts recording a video, turning the webcam on if needed, with sound unless recording.sound is \"off\". It goes \
+             on until recording_stop. Only when the person asks for it.",
+            json!({}),
+            &[],
+            changes.clone(),
+        ),
+        tool(
+            "recording_stop",
+            "Stops the recording, whoever started it, and returns where the video is saved and how long it is.",
+            json!({}),
+            &[],
+            changes.clone(),
+        ),
         tool(
             "settings_list",
             "Every setting of GlowCam with its value now, what it may be and what it does. Pass a group for only that one.",
@@ -272,10 +297,13 @@ mod tests {
     }
 
     #[test]
-    fn no_tool_sees_the_picture() {
+    fn no_tool_returns_a_picture() {
+        let answer = send("tools/call", json!({ "name": "settings_list" }));
+        let content = answer["result"]["content"].as_array().unwrap();
+        assert!(content.iter().all(|c| c["type"] == "text"));
         for tool in tools() {
             let name = tool["name"].as_str().unwrap();
-            assert!(!["photo", "record", "screenshot", "picture", "frame"].iter().any(|w| name.contains(w)), "{name}");
+            assert!(!["screenshot", "picture", "frame", "see"].iter().any(|w| name.contains(w)), "{name}");
             assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{name}");
         }
     }
