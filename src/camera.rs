@@ -365,6 +365,97 @@ fn run(
     result
 }
 
+/// How far the light parts of a picture are from the dark ones, 0 to 255.
+pub fn contrast(frame: &Frame) -> f32 {
+    let mut light: Vec<u8> = frame.data.chunks_exact(4).step_by(89).map(|px| px[1]).collect();
+    light.sort_unstable();
+    let at = |percent: usize| light.get(light.len() * percent / 100).map_or(0.0, |v| f32::from(*v));
+    at(98) - at(10)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    /// The person has chosen, or it does not work here.
+    Off,
+    Watching,
+    /// A shorter exposure is on, but its pictures are not shown yet.
+    Trying { value: f64, since: Instant },
+    Chosen,
+    /// It was too dark, and automatic is on its way back.
+    Returning { since: Instant },
+}
+
+/// In a dim room automatic exposure can take a webcam from 30 to 7 fps, so a shorter one is tried. In
+/// a room that is too dark this leaves nothing of the picture but grey, and then it is put back.
+struct Smoother {
+    step: Step,
+    /// The contrast with automatic exposure.
+    before: f32,
+    counted: u32,
+    since: Option<Instant>,
+}
+
+impl Smoother {
+    fn new(on: bool) -> Self {
+        Self { step: if on { Step::Watching } else { Step::Off }, before: 0.0, counted: 0, since: None }
+    }
+
+    /// Looks at the next picture. Returns what to change on the camera, and whether to show the picture.
+    fn see(&mut self, now: Instant, exposure: &Control, contrast: impl Fn() -> f32) -> (Option<Command>, bool) {
+        let auto = Command::Auto("Exposure", true);
+        // Both sides of a change need a moment before the pictures show it.
+        let settled = |since: Instant| now - since > Duration::from_millis(700);
+        match self.step {
+            Step::Off => {}
+            Step::Watching | Step::Chosen => {
+                let since = *self.since.get_or_insert(now);
+                self.counted += 1;
+                let passed = now - since;
+                if passed <= Duration::from_secs(2) {
+                    return (None, true);
+                }
+                let fps = f64::from(self.counted) / passed.as_secs_f64();
+                (self.counted, self.since) = (0, Some(now));
+                if self.step == Step::Chosen {
+                    // The light may have gone since.
+                    if contrast() < 0.25 * self.before {
+                        self.step = Step::Returning { since: now };
+                        return (Some(auto), false);
+                    }
+                } else if fps < 20.0 && exposure.auto == Some(true) {
+                    self.before = contrast();
+                    let value = SMOOTH_EXPOSURE.clamp(exposure.min, exposure.max);
+                    self.step = Step::Trying { value, since: now };
+                    return (Some(Command::Value("Exposure", value)), false);
+                }
+            }
+            Step::Trying { since, .. } if !settled(since) => return (None, false),
+            Step::Trying { value, .. } => {
+                (self.counted, self.since) = (0, None);
+                if contrast() >= 0.4 * self.before {
+                    self.step = Step::Chosen;
+                } else if value < SMOOTH_EXPOSURE + 1.0 && value < exposure.max {
+                    // Twice as long gives half the speed, which is still better than automatic.
+                    let value = (value + 1.0).min(exposure.max);
+                    self.step = Step::Trying { value, since: now };
+                    return (Some(Command::Value("Exposure", value)), false);
+                } else {
+                    self.step = Step::Returning { since: now };
+                    return (Some(auto), false);
+                }
+            }
+            Step::Returning { since } => {
+                // Not for long, in case the light really is gone.
+                if contrast() < 0.7 * self.before && now - since < Duration::from_secs(2) {
+                    return (None, false);
+                }
+                self.step = Step::Off;
+            }
+        }
+        (None, true)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pump(
     shared: &Shared,
@@ -375,35 +466,22 @@ fn pump(
     device: &VideoDeviceController,
     faces: &SyncSender<Arc<Frame>>,
     cutter: &SyncSender<Arc<Frame>>,
-    mut watch_speed: bool,
+    watch_speed: bool,
 ) -> Result<()> {
     go_first();
     let mut last = Instant::now();
-    // In a dim room auto exposure can take this webcam from 30 to 7 fps. Unless the person has
-    // chosen otherwise, that is noticed and Smooth motion is switched on for them.
-    let (mut counted, mut since) = (0, Instant::now());
+    let mut smoother = Smoother::new(watch_speed);
     while !shared.stop.load(Ordering::Relaxed) {
         let mut changed = false;
         for command in inbox.try_iter() {
             changed = true;
-            watch_speed &= !command.sets("Exposure");
+            if command.sets("Exposure") {
+                smoother.step = Step::Off;
+            }
             apply(device, &shared.controls.lock().unwrap(), &command);
         }
         if changed {
             *shared.controls.lock().unwrap() = read_controls(device);
-        }
-
-        if watch_speed && since.elapsed() > Duration::from_secs(2) {
-            let fps = f64::from(counted) / since.elapsed().as_secs_f64();
-            (counted, since) = (0, Instant::now());
-            let mut controls = shared.controls.lock().unwrap();
-            let slow = controls.iter().find(|c| c.name == "Exposure" && c.auto == Some(true));
-            if let Some(exposure) = slow.filter(|_| fps < 20.0) {
-                watch_speed = false;
-                let value = SMOOTH_EXPOSURE.clamp(exposure.min, exposure.max);
-                apply(device, &controls, &Command::Value("Exposure", value));
-                *controls = read_controls(device);
-            }
         }
 
         match ready.recv_timeout(Duration::from_millis(100)) {
@@ -424,12 +502,24 @@ fn pump(
         let now = crate::record::now();
         let time = newest.SystemRelativeTime().and_then(|t| t.Value()).map_or(now, |t| t.duration);
         let time = if (0..5_000_000).contains(&(now - time)) { time } else { now };
-        let seq = shared.frames.fetch_add(1, Ordering::Relaxed) + 1;
+        let seq = shared.frames.load(Ordering::Relaxed) + 1;
         let frame = Arc::new(copy(&bitmap, seq, time)?);
+        last = Instant::now();
+        let exposure = shared.controls.lock().unwrap().iter().find(|c| c.name == "Exposure").cloned();
+        if let Some(exposure) = exposure {
+            let (command, show) = smoother.see(last, &exposure, || contrast(&frame));
+            if let Some(command) = command {
+                let mut controls = shared.controls.lock().unwrap();
+                apply(device, &controls, &command);
+                *controls = read_controls(device);
+            }
+            if !show {
+                continue;
+            }
+        }
+        shared.frames.store(seq, Ordering::Relaxed);
         *shared.frame.lock().unwrap() = Some(frame.clone());
         shared.status.lock().unwrap().clear();
-        last = Instant::now();
-        counted += 1;
         // The tracker takes the newest frame when it is free; it never holds up the picture.
         let _ = faces.try_send(frame.clone());
         if shared.want_cutout.load(Ordering::Relaxed) {
@@ -735,6 +825,47 @@ fn apply(device: &VideoDeviceController, controls: &[Control], command: &Command
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs a pretend webcam for 12 seconds, whose pictures have `contrast(exposure)`, where None is
+    /// automatic at 8 fps. Returns its last exposure and the lowest contrast that was shown.
+    fn smooth(contrast: impl Fn(Option<f64>, f32) -> f32) -> (Option<f64>, f32) {
+        let mut smoother = Smoother::new(true);
+        let (start, mut at, mut lowest) = (Instant::now(), 0.0_f32, f32::MAX);
+        let mut control = read_controls_for_test();
+        let mut value = None;
+        while at < 12.0 {
+            at += if value.is_some() { 0.033 } else { 0.125 };
+            let now = start + Duration::from_secs_f32(at);
+            let (command, show) = smoother.see(now, &control, || contrast(value, at));
+            if show {
+                lowest = lowest.min(contrast(value, at));
+            }
+            match command {
+                Some(Command::Value(_, v)) => value = Some(v),
+                Some(Command::Auto(..)) => value = None,
+                _ => {}
+            }
+            control.auto = Some(value.is_none());
+        }
+        (value, lowest)
+    }
+
+    fn read_controls_for_test() -> Control {
+        Control { name: "Exposure", min: -8.0, max: 0.0, step: 1.0, default: -6.0, value: -5.0, auto: Some(true) }
+    }
+
+    #[test]
+    fn smooth_motion_never_costs_the_picture() {
+        // The numbers of a real webcam in a dark room: with a shorter exposure all is one grey.
+        let dark = smooth(|value, _| if value.is_some() { 1.0 } else { 137.0 });
+        assert_eq!(dark, (None, 137.0), "back to automatic, and the grey was never shown");
+        let dim = smooth(|value, _| if value.is_some() { 80.0 } else { 137.0 });
+        assert_eq!(dim, (Some(SMOOTH_EXPOSURE), 80.0), "enough light for it");
+        let between = smooth(|value, _| value.map_or(137.0, |v| if v < -4.5 { 20.0 } else { 70.0 }));
+        assert_eq!(between, (Some(SMOOTH_EXPOSURE + 1.0), 70.0), "half as fast is the best here");
+        let evening = smooth(|value, at| if value.is_some() && at > 6.0 { 5.0 } else { 137.0 });
+        assert_eq!(evening.0, None, "goes back when the light goes");
+    }
     use crate::demo;
 
     /// How far the drawn face has been pushed sideways in picture `seq`, in pixels.

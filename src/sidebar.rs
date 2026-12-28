@@ -1,7 +1,7 @@
 //! Everything on the right of the window: looks, sliders, camera and settings.
 
 use crate::app::{App, BUILT_IN, Tab};
-use crate::camera::{Camera, Command, Control, SMOOTH_EXPOSURE};
+use crate::camera::{Camera, Command, Control, Frame, SMOOTH_EXPOSURE, contrast};
 use crate::filter::Back;
 use crate::record::Progress;
 use crate::settings;
@@ -388,7 +388,8 @@ impl App {
         if self.settings.camera.as_ref().is_some_and(|id| *id != using) && !again {
             ui.weak("The camera you chose is not plugged in, so another one is used.");
         }
-        smooth_motion(ui, &controls, &mut told);
+        let frame = camera.shared.frame.lock().unwrap().clone();
+        smooth_motion(ui, &controls, frame.as_deref(), &mut told);
         for control in &controls {
             camera_control(ui, camera, control, &mut told);
         }
@@ -475,7 +476,7 @@ fn swatch(ui: &mut egui::Ui, colour: &mut [f32; 3]) {
 }
 
 /// Auto exposure slows the camera right down in a dim room. This trades some light for 30 fps.
-fn smooth_motion(ui: &mut egui::Ui, controls: &[Control], told: &mut Option<Command>) {
+fn smooth_motion(ui: &mut egui::Ui, controls: &[Control], frame: Option<&Frame>, told: &mut Option<Command>) {
     let Some(exposure) = controls.iter().find(|c| c.name == "Exposure" && c.auto.is_some()) else {
         return;
     };
@@ -487,6 +488,9 @@ fn smooth_motion(ui: &mut egui::Ui, controls: &[Control], told: &mut Option<Comm
         } else {
             Command::Auto("Exposure", true)
         });
+    }
+    if on && frame.is_some_and(|f| contrast(f) < 12.0) {
+        ui.colored_label(RED, "It is too dark here for Smooth motion. Turn it off, or turn on a light.");
     }
 }
 
