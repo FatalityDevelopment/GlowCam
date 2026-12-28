@@ -4,6 +4,7 @@ mod app;
 mod camera;
 mod demo;
 mod detect;
+mod errand;
 mod face;
 mod filter;
 mod lift;

@@ -25,7 +25,8 @@ pub enum Ask {
     Camera(Option<Arc<Shared>>),
     /// A picture for behind the person: RGBA, cropped to the camera's shape.
     Backdrop(u32, u32, Vec<u8>),
-    Photo(PathBuf),
+    /// Where to save the next picture, or none to take no photo after all.
+    Photo(Option<PathBuf>),
     Record(PathBuf, Mic),
     StopRecording,
     Quit,
@@ -201,7 +202,7 @@ impl Work {
                 self.filter.set_backdrop(&self.device, &self.queue, w, h, &rgba);
                 self.redraw = true;
             }
-            Ask::Photo(path) => self.photo = Some(path),
+            Ask::Photo(path) => self.photo = path,
             Ask::Record(path, mic) => {
                 if self.recorder.is_none() {
                     let recorder = Recorder::start(path, mic);
