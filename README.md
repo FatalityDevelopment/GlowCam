@@ -6,7 +6,10 @@ A webcam studio for Windows: live face filters and camera controls, all on your 
 - Live preview with the camera's own controls (exposure, white balance and so on)
 - Your settings, your own looks and each camera's controls are remembered
 - Runs beside the clock if you like, with the webcam off until an app uses it, and can start with Windows
-- Hotkeys in every app: Ctrl+Alt+1 to 9 for looks, Ctrl+Alt+F for filters, Ctrl+Alt+B for blur
+- Photos and videos with sound, with your look and background in them. Recording goes on while Windows is locked, the
+  window is closed or the screen is off, and the icon beside the clock is red meanwhile
+- Webcam splitter: up to four GlowCam cameras, so several apps can use your webcam at the same time
+- Hotkeys in every app: Ctrl+Alt+1 to 9 for looks, F for filters, B for blur, P for a photo, R to start or stop recording
 - Makeup that follows your face: lipstick, blush and eye colour. Also bigger eyes and a slimmer face, off to begin with
 - A tan for your face, neck, ears and arms that leaves hair, eyes, teeth and the room alone
 - Auto light evens out a dark or yellow room, Less grain cleans up a dim picture, and Auto framing follows you
@@ -21,12 +24,21 @@ Needs Windows 11. Press **Set up virtual camera** in the app and allow it when W
 `C:\Program Files\GlowCam` and registers it. **Remove** in the app undoes both. Then pick GlowCam as the camera in
 Zoom or Discord, while GlowCam is running.
 
+- Windows gives a camera to one app at a time. Under **Webcam splitter** you choose how many GlowCams there are: GlowCam,
+  GlowCam 2 and so on. Pick a different one in each app. They all show the same picture
 - Other apps get the picture unmirrored, 1280x720 at 30 fps
 - Pictures are only sent while an app is using the camera, through memory and never through a file
 - If a background is chosen but you cannot be found, everything is blurred or covered, so the room does not show
 - When GlowCam closes, others see plain grey instead of a frozen picture
 
 `link` is the memory both sides share, and `vcam` is the camera that Windows loads.
+
+## Recordings
+Saved in `Videos\GlowCam` unless you choose another folder, as MP4 (H.264 and AAC, 1280x720 at 30 fps), about 2.3 GB an
+hour. The file is written in short complete parts, so a crash costs the last moment and not the recording. It stops by
+itself while there is still 500 MB free. The PC is kept awake meanwhile, but closing a laptop's lid can still put it to sleep.
+
+The picture is made on a thread of its own (`studio.rs`), so it does not depend on the window being drawn.
 
 ## Models
 All three are built into the app and run on your own processor, with the AI engine that comes with Windows. No picture

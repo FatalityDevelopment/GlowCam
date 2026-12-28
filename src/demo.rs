@@ -65,7 +65,7 @@ pub fn frame(seq: u64) -> Frame {
             data.extend([b, g, r, 255.0].map(|v: f32| v.clamp(0.0, 255.0) as u8));
         }
     }
-    Frame { width: WIDTH, height: HEIGHT, data, seq }
+    Frame { width: WIDTH, height: HEIGHT, data, seq, time: 0 }
 }
 
 fn oval(x: f32, y: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> f32 {

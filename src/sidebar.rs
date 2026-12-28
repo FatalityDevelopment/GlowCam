@@ -1,11 +1,15 @@
 //! Everything on the right of the window: looks, sliders, camera and settings.
 
-use crate::app::{App, BUILT_IN};
+use crate::app::{App, BUILT_IN, Tab};
 use crate::camera::{Camera, Command, Control, SMOOTH_EXPOSURE};
 use crate::filter::Back;
+use crate::record::Progress;
 use crate::settings;
-use crate::vcam::Setup;
+use crate::sound::{self, Mic};
+use crate::vcam::{MOST, Setup, camera_name};
 use eframe::egui::{self, Color32, RichText, Slider};
+use std::path::Path;
+use std::sync::atomic::Ordering;
 
 const RED: Color32 = Color32::from_rgb(240, 140, 120);
 
@@ -18,7 +22,30 @@ impl App {
                 ui.checkbox(&mut self.look.on, "Filters on");
             });
         });
+        ui.horizontal(|ui| {
+            for (tab, name) in [(Tab::Look, "Look"), (Tab::Record, "Photo and video"), (Tab::Camera, "Camera and apps")] {
+                if ui.selectable_label(self.tab == tab, name).clicked() && self.tab != tab {
+                    self.tab = tab;
+                    if tab == Tab::Record {
+                        self.microphones = sound::microphones();
+                    }
+                }
+            }
+        });
         ui.separator();
+        match self.tab {
+            Tab::Look => self.look_tab(ui),
+            Tab::Record => self.record_tab(ui),
+            Tab::Camera => {
+                self.other_apps(ui);
+                self.camera_part(ui);
+                self.program(ui);
+            }
+        }
+        ui.add_space(12.0);
+    }
+
+    fn look_tab(&mut self, ui: &mut egui::Ui) {
         self.looks(ui);
         ui.add_space(6.0);
 
@@ -49,7 +76,6 @@ impl App {
         });
 
         self.background(ui);
-        self.other_apps(ui);
 
         let look = &mut self.look;
         section(ui, "View");
@@ -68,10 +94,99 @@ impl App {
         if look.split {
             ui.add(Slider::new(&mut look.split_at, 0.02..=0.98).show_value(false).text("Divider"));
         }
+    }
 
-        self.camera_part(ui);
-        self.program(ui);
-        ui.add_space(12.0);
+    fn record_tab(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Photo");
+        ui.horizontal(|ui| {
+            let button = egui::Button::new("Take photo").min_size(egui::vec2(120.0, 28.0));
+            if ui.add_enabled(self.photo_due.is_none(), button).clicked() {
+                self.take_photo();
+            }
+            ui.checkbox(&mut self.settings.photo_timer, "3 second timer");
+        });
+        match &self.state.photo {
+            Some(Ok(path)) => saved(ui, path),
+            Some(Err(problem)) => drop(ui.colored_label(RED, problem)),
+            None => {}
+        }
+
+        section(ui, "Video");
+        let going = self.recording().is_some();
+        let label = if going { "Stop recording" } else { "Start recording" };
+        let colour = if going { Color32::from_rgb(150, 30, 40) } else { ui.visuals().widgets.inactive.weak_bg_fill };
+        ui.horizontal(|ui| {
+            if ui.add(egui::Button::new(label).min_size(egui::vec2(120.0, 28.0)).fill(colour)).clicked() {
+                self.start_or_stop();
+            }
+            if let Some(recording) = self.recording() {
+                ui.label(RichText::new(clock(recording)).monospace());
+            }
+        });
+        if let Some(recording) = &self.state.recording {
+            if going {
+                if self.settings.mic != Mic::Off {
+                    let loud = recording.loudness.load(Ordering::Relaxed) as f32 / 32768.0;
+                    ui.add(egui::ProgressBar::new(loud.sqrt()).desired_height(6.0)).on_hover_text("Microphone");
+                }
+                let trouble = recording.trouble.lock().unwrap();
+                if !trouble.is_empty() {
+                    ui.colored_label(RED, trouble.as_str());
+                }
+                let silent = recording.length.load(Ordering::Relaxed) > 4000 && !recording.heard.load(Ordering::Relaxed);
+                if silent && trouble.is_empty() && self.settings.mic != Mic::Off {
+                    ui.colored_label(RED, "The microphone is silent. Look for a mute key on your keyboard, or pick another one.");
+                }
+            }
+            if let Some(end) = &*recording.end.lock().unwrap() {
+                if !end.problem.is_empty() {
+                    ui.colored_label(RED, &end.problem);
+                }
+                if let Some(path) = &end.file {
+                    saved(ui, path);
+                }
+            }
+            if recording.missed.load(Ordering::Relaxed) > 30 {
+                ui.colored_label(RED, "This PC could not keep up, so some of the video is not smooth.");
+            }
+        }
+        ui.add_enabled_ui(!going, |ui| {
+            let name = match &self.settings.mic {
+                Mic::Off => "No sound",
+                Mic::Usual => "Windows' usual microphone",
+                Mic::Chosen(id) => {
+                    self.microphones.iter().find(|(_, i)| i == id).map_or("Not plugged in", |(name, _)| name)
+                }
+            };
+            egui::ComboBox::from_label("Sound").width(190.0).truncate().selected_text(name).show_ui(ui, |ui| {
+                let mic = &mut self.settings.mic;
+                ui.selectable_value(mic, Mic::Usual, "Windows' usual microphone");
+                for (name, id) in &self.microphones {
+                    ui.selectable_value(mic, Mic::Chosen(id.clone()), name);
+                }
+                ui.selectable_value(mic, Mic::Off, "No sound");
+            });
+        });
+        ui.weak("Keeps recording when you lock Windows, close this window or the screen turns off. \
+                 The PC stays awake meanwhile, but closing a laptop's lid can still put it to sleep.");
+
+        section(ui, "Saved in");
+        ui.add(egui::Label::new(self.folder().display().to_string()).truncate());
+        ui.horizontal(|ui| {
+            if ui.button("Open folder").clicked() {
+                let _ = std::fs::create_dir_all(self.folder());
+                let _ = std::process::Command::new("explorer").arg(self.folder()).spawn();
+            }
+            if ui.button("Change").clicked() {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    self.settings.folder = Some(folder);
+                }
+            }
+            if self.settings.folder.is_some() && ui.button("Usual place").clicked() {
+                self.settings.folder = None;
+            }
+        });
+        ui.weak("Video is 1280x720 with your look and background, and is not mirrored. It takes about 2.3 GB an hour.");
     }
 
     fn looks(&mut self, ui: &mut egui::Ui) {
@@ -192,14 +307,15 @@ impl App {
 
     fn other_apps(&mut self, ui: &mut egui::Ui) {
         section(ui, "Use in Zoom and Discord");
+        let wanted = self.settings.copies.max(1);
         let camera = &mut self.virtual_camera;
         if camera.is_asking() {
             ui.label("Waiting for Windows…");
         } else if camera.setup == Setup::Ready {
-            let mut on = camera.is_on();
+            let mut on = camera.count() > 0;
             ui.horizontal(|ui| {
                 if ui.checkbox(&mut on, "Virtual camera").changed() {
-                    camera.switch(on);
+                    camera.switch(if on { wanted } else { 0 });
                     self.settings.virtual_camera = on;
                 }
                 let hint = "Takes GlowCam off Windows' list of cameras. You can set it up again later.";
@@ -209,8 +325,25 @@ impl App {
                 }
             });
             if on && camera.problem.lock().unwrap().is_empty() {
-                let in_use = camera.viewer().is_some();
+                let in_use = camera.is_watched();
                 ui.weak(if in_use { "An app is using it now." } else { "Pick GlowCam as the camera in your app." });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let hint = "Windows gives a camera to one app at a time. With more than one GlowCam, \
+                                each app can have its own, all at once.";
+                    ui.label("Webcam splitter:").on_hover_text(hint);
+                    for count in 1..=MOST {
+                        if ui.selectable_label(wanted == count, count.to_string()).on_hover_text(hint).clicked() {
+                            self.settings.copies = count;
+                            camera.switch(count);
+                        }
+                    }
+                    ui.label(if wanted == 1 { "app" } else { "apps" });
+                });
+                if wanted > 1 {
+                    let names: Vec<String> = (0..wanted).map(camera_name).collect();
+                    ui.weak(format!("Pick a different one in each app: {}.", names.join(", ")));
+                }
             }
         } else {
             let (label, hint) = if camera.setup == Setup::Old {
@@ -284,7 +417,8 @@ impl App {
             }
             self.starts_with_windows = settings::starts_with_windows();
         }
-        let hint = "Ctrl+Alt+1 to 9 for looks, Ctrl+Alt+F for filters, Ctrl+Alt+B for blur.";
+        let hint = "Ctrl+Alt+1 to 9 for looks, Ctrl+Alt+F for filters, Ctrl+Alt+B for blur, \
+                    Ctrl+Alt+P for a photo, Ctrl+Alt+R to start or stop recording.";
         ui.checkbox(&mut self.settings.hotkeys, "Hotkeys in every app").on_hover_text(hint);
         if self.settings.hotkeys && self.keys_taken {
             ui.colored_label(RED, "Another program already uses some of the hotkeys.");
@@ -293,6 +427,24 @@ impl App {
             ui.colored_label(RED, &self.save_problem);
         }
     }
+}
+
+/// Hours, minutes and seconds.
+pub fn clock(recording: &Progress) -> String {
+    let s = recording.length.load(Ordering::Relaxed) / 1000;
+    if s < 3600 { format!("{:02}:{:02}", s / 60, s % 60) } else { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) }
+}
+
+fn saved(ui: &mut egui::Ui, path: &Path) {
+    ui.horizontal(|ui| {
+        if ui.button("Show").clicked() {
+            use std::os::windows::process::CommandExt;
+            let show = format!("/select,\"{}\"", path.display());
+            let _ = std::process::Command::new("explorer").raw_arg(show).spawn();
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        ui.add(egui::Label::new(format!("Saved {name}")).truncate());
+    });
 }
 
 fn section(ui: &mut egui::Ui, title: &str) {

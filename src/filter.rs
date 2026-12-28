@@ -266,6 +266,7 @@ struct Pictures {
     result: wgpu::Texture,
     result_view: wgpu::TextureView,
     /// The same picture as other apps get it: never mirrored, no divider, no mask.
+    sent: wgpu::Texture,
     sent_view: wgpu::TextureView,
     nv12: wgpu::Texture,
     nv12_view: wgpu::TextureView,
@@ -494,9 +495,35 @@ impl Filter {
         self.staging.unmap();
     }
 
+    /// The picture asked for with `send`, in the camera's full size, as RGBA.
+    pub fn photo(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<((u32, u32), Vec<u8>)> {
+        self.pictures.as_ref().map(|p| (p.size, read(device, queue, &p.sent)))
+    }
+
     pub fn result(&self) -> Option<(&wgpu::TextureView, (u32, u32))> {
         self.pictures.as_ref().map(|p| (&p.result_view, p.size))
     }
+}
+
+/// Copies a texture of four bytes a pixel back from the graphics card, tightly packed.
+fn read(device: &wgpu::Device, queue: &wgpu::Queue, from: &wgpu::Texture) -> Vec<u8> {
+    let (w, h) = (from.width(), from.height());
+    let row = (w * 4).next_multiple_of(256);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(row * h),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None };
+    let to = wgpu::TexelCopyBufferInfo { buffer: &buffer, layout };
+    encoder.copy_texture_to_buffer(from.as_image_copy(), to, from.size());
+    queue.submit([encoder.finish()]);
+    buffer.map_async(wgpu::MapMode::Read, .., |_| {});
+    device.poll(wgpu::PollType::wait_indefinitely()).expect("the graphics card answers");
+    let mapped = buffer.get_mapped_range(..).expect("just mapped");
+    mapped.chunks_exact(row as usize).flat_map(|line| &line[..w as usize * 4]).copied().collect()
 }
 
 fn begin<'a>(encoder: &'a mut wgpu::CommandEncoder, view: &wgpu::TextureView) -> wgpu::RenderPass<'a> {
@@ -633,12 +660,14 @@ fn make_pictures(device: &wgpu::Device, (w, h): (u32, u32)) -> Pictures {
     };
     let source = texture(device, w, h, wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureUsages::COPY_DST);
     let result = texture(device, w, h, format_of("finish"), target | wgpu::TextureUsages::COPY_SRC);
+    let sent = texture(device, w, h, format_of("finish"), target | wgpu::TextureUsages::COPY_SRC);
     let calm = texture(device, w, h, format_of("calm"), target | wgpu::TextureUsages::COPY_SRC);
     let before = texture(device, w, h, format_of("calm"), wgpu::TextureUsages::COPY_DST);
     let nv12 = texture(device, SENT.0, SENT.1, format_of("nv12"), target | wgpu::TextureUsages::COPY_SRC);
     Pictures {
         size: (w, h),
-        sent_view: texture(device, w, h, format_of("finish"), target).create_view(&Default::default()),
+        sent_view: sent.create_view(&Default::default()),
+        sent,
         nv12_view: nv12.create_view(&Default::default()),
         nv12,
         source_view: source.create_view(&Default::default()),
@@ -745,40 +774,10 @@ mod tests {
         (frame, out)
     }
 
+    /// As BGRA, so it compares directly with the input.
     fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, filter: &Filter) -> Vec<u8> {
-        let (w, h) = filter.pictures.as_ref().unwrap().size;
-        let row = (w * 4).next_multiple_of(256);
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: u64::from(row * h),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let result = &filter.pictures.as_ref().unwrap().result;
-        encoder.copy_texture_to_buffer(
-            result.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(row),
-                    rows_per_image: None,
-                },
-            },
-            result.size(),
-        );
-        queue.submit([encoder.finish()]);
-        buffer.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let mapped = buffer.get_mapped_range(..).unwrap();
-        // Back to tightly packed BGRA, so it compares directly with the input.
-        let mut out = Vec::new();
-        for y in 0..h as usize {
-            for px in mapped[y * row as usize..][..w as usize * 4].chunks(4) {
-                out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-            }
-        }
+        let mut out = read(device, queue, &filter.pictures.as_ref().unwrap().result);
+        out.chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
         out
     }
 
@@ -865,7 +864,7 @@ mod tests {
             let v = (base + (seed >> 24) as i32 % 17 - 8) as u8;
             data.extend([v, v, v, 255]);
         }
-        Frame { width: 320, height: 180, data, seq: 1 }
+        Frame { width: 320, height: 180, data, seq: 1, time: 0 }
     }
 
     #[test]
@@ -1119,6 +1118,20 @@ mod tests {
     }
 
     #[test]
+    fn a_photo_is_what_others_see() {
+        let (device, queue, _) = headless().expect("a graphics device");
+        let mut filter = Filter::new(&device);
+        let frame = demo::frame(1);
+        filter.upload(&device, &queue, &frame);
+        let look = Look { on: false, mirror: true, split: true, show_mask: true, ..Look::NATURAL };
+        filter.render(&device, &queue, &look, &Scene::whole(None, 0.0), true);
+        let (size, rgba) = filter.photo(&device, &queue).unwrap();
+        assert_eq!(size, (frame.width, frame.height));
+        let worst = frame.data.chunks(4).zip(rgba.chunks(4)).map(|(a, b)| a[2].abs_diff(b[0]).max(a[0].abs_diff(b[2])));
+        assert!(worst.max().unwrap() <= 1);
+    }
+
+    #[test]
     fn the_room_stays_hidden_until_the_person_is_found() {
         for on in [true, false] {
             let look = Look { on, back: Back::Colour, back_colour: [1.0, 0.0, 0.0], glow: 0.0, warmth: 0.0, contrast: 0.0, ..Look::NATURAL };
@@ -1208,7 +1221,7 @@ mod tests {
         let frame = || {
             let mut data = photo.as_raw().clone();
             data.chunks_exact_mut(4).for_each(|px| px.swap(0, 2));
-            Frame { width: 1280, height: 720, data, seq: 1 }
+            Frame { width: 1280, height: 720, data, seq: 1, time: 0 }
         };
         let found = crate::detect::Detector::new().unwrap().track(&frame()).unwrap().expect("a face");
         let mut mapper = mesh::Mapper::new().unwrap();

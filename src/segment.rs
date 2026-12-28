@@ -78,7 +78,7 @@ mod tests {
     #[test]
     fn a_blank_wall_has_no_person() {
         let data = vec![128; 1280 * 720 * 4];
-        let frame = Frame { width: 1280, height: 720, data, seq: 1 };
+        let frame = Frame { width: 1280, height: 720, data, seq: 1, time: 0 };
         let mask = Segmenter::new().unwrap().person(&frame).unwrap();
         let share = mask.iter().filter(|v| **v > 127).count() as f32 / mask.len() as f32;
         assert!(share < 0.02, "{share} of a wall was taken for a person");

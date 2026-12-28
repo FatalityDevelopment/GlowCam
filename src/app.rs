@@ -1,11 +1,10 @@
-//! The window's lifecycle: the camera, the picture, and what is remembered between runs.
+//! The window's lifecycle: the camera, photos and recordings, and what is remembered between runs.
 
 use crate::camera::{Camera, Command};
-use crate::demo;
-use crate::face::{Sighting, Steady};
-use crate::filter::{Back, Filter, Look, Scene};
-use crate::light::{Framing, Light};
+use crate::filter::{Back, Look};
+use crate::record;
 use crate::settings::{self, Kept, Preset, Settings};
+use crate::studio::{Ask, State, Studio};
 use crate::tray::{self, Tray, Wish};
 use crate::vcam::{Setup, VirtualCamera};
 use eframe::egui::{self, Color32, RichText};
@@ -30,25 +29,32 @@ pub const BUILT_IN: [(&str, Look); 4] = [
     ("Glam", Look::GLAM),
 ];
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Tab {
+    #[default]
+    Look,
+    Record,
+    Camera,
+}
+
 pub struct App {
     ctx: egui::Context,
     render: egui_wgpu::RenderState,
-    filter: Filter,
+    studio: Studio,
     picture: Option<egui::TextureId>,
+    /// Which of the studio's textures that is.
+    texture: u64,
+    pub state: State,
+    pub tab: Tab,
+    pub microphones: Vec<(String, String)>,
+    /// When to take the photo that was asked for.
+    pub photo_due: Option<Instant>,
+    /// When the camera was opened. A photo waits for it to get used to the light.
+    opened: Instant,
     pub camera: Option<Camera>,
-    demo_face: Option<Sighting>,
-    steady: Steady,
     pub look: Look,
-    last_seq: u64,
-    last_frame: Instant,
+    /// The look the studio has.
     drawn: Look,
-    redraw: bool,
-    fps: f32,
-    /// What the room's light needs, and what is applied while easing towards it.
-    light_goal: Light,
-    light: Light,
-    framing: Framing,
-    measured: Instant,
     pub backdrop_problem: String,
     pub virtual_camera: VirtualCamera,
 
@@ -67,6 +73,8 @@ pub struct App {
     /// What the keys were last set up for: on or off, and how many looks.
     keys_for: Option<(bool, usize)>,
     pub keys_taken: bool,
+    /// Quit was chosen, so the window really closes.
+    quitting: bool,
     /// The window is closed and only the icon beside the clock is left.
     hidden: bool,
     starts: Start,
@@ -85,22 +93,18 @@ impl App {
         }
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
-            filter: Filter::new(&render.device),
+            studio: Studio::open(render.device.clone(), render.queue.clone(), look, start.demo, cc.egui_ctx.clone()),
             render,
             picture: None,
+            texture: 0,
+            state: State::default(),
+            tab: Tab::default(),
+            microphones: Vec::new(),
+            photo_due: None,
+            opened: Instant::now(),
             camera: None,
-            demo_face: None,
-            steady: Steady::default(),
             look,
-            last_seq: 0,
-            last_frame: Instant::now(),
             drawn: look,
-            redraw: true,
-            fps: 0.0,
-            light_goal: Light::default(),
-            light: Light::default(),
-            framing: Framing::default(),
-            measured: Instant::now() - Duration::from_secs(1),
             backdrop_problem: String::new(),
             virtual_camera: VirtualCamera::new(),
             saved: settings.clone(),
@@ -114,6 +118,7 @@ impl App {
             tray: None,
             keys_for: None,
             keys_taken: false,
+            quitting: false,
             hidden: start.hidden,
             starts: start,
             needed: Instant::now(),
@@ -122,13 +127,10 @@ impl App {
         if let Some(path) = app.settings.backdrop.clone() {
             app.load_backdrop(&path);
         }
-        if start.demo {
-            app.demo_face = Some(demo::mapped());
-            app.show(&demo::frame(1));
-            app.filter.set_person(&app.render.device, &app.render.queue, &demo::person());
-        } else {
-            let ready = app.virtual_camera.setup == Setup::Ready;
-            app.virtual_camera.switch(ready && app.settings.virtual_camera);
+        if !start.demo {
+            if app.virtual_camera.setup == Setup::Ready {
+                app.virtual_camera.switch(app.copies());
+            }
             let ctx = cc.egui_ctx.clone();
             tray::when_started_again(move || {
                 tray::SHOW.store(true, Ordering::Relaxed);
@@ -144,13 +146,47 @@ impl App {
 
     /// Starts the chosen camera, closing the one in use first.
     pub fn open_camera(&mut self) {
-        self.camera = None;
-        self.last_seq = 0;
-        self.steady = Steady::default();
-        self.filter.forget_person(&self.render.device, &self.render.queue);
-        let ctx = self.ctx.clone();
+        self.close_camera();
+        let (ctx, bell) = (self.ctx.clone(), self.studio.bell());
         let (wanted, kept) = (self.settings.camera.clone(), self.settings.controls.clone());
-        self.camera = Some(Camera::open(wanted, kept, move || ctx.request_repaint()));
+        let camera = Camera::open(wanted, kept, move || bell());
+        self.studio.ask(Ask::Camera(Some(camera.shared.clone())));
+        self.camera = Some(camera);
+        self.opened = Instant::now();
+        ctx.request_repaint_after(Duration::from_millis(300));
+    }
+
+    fn close_camera(&mut self) {
+        if self.camera.take().is_some() {
+            self.studio.ask(Ask::Camera(None));
+        }
+    }
+
+    /// How many virtual cameras there should be.
+    pub fn copies(&self) -> usize {
+        if self.settings.virtual_camera { self.settings.copies.max(1) } else { 0 }
+    }
+
+    pub fn folder(&self) -> PathBuf {
+        self.settings.folder.clone().unwrap_or_else(record::usual_folder)
+    }
+
+    /// The recording that is going on, or being finished.
+    pub fn recording(&self) -> Option<&record::Progress> {
+        self.state.recording.as_deref().filter(|r| r.end.lock().unwrap().is_none())
+    }
+
+    pub fn take_photo(&mut self) {
+        let wait = if self.settings.photo_timer { 3 } else { 0 };
+        self.photo_due = Some(Instant::now() + Duration::from_secs(wait));
+    }
+
+    pub fn start_or_stop(&mut self) {
+        if self.recording().is_some() {
+            self.studio.ask(Ask::StopRecording);
+        } else {
+            self.studio.ask(Ask::Record(record::new_file(&self.folder(), "mp4"), self.settings.mic.clone()));
+        }
     }
 
     /// Changes a camera control and remembers it for that camera.
@@ -171,89 +207,52 @@ impl App {
         let _ = camera.commands.send(command);
     }
 
-    fn show(&mut self, frame: &crate::camera::Frame) {
-        let (device, queue) = (&self.render.device, &self.render.queue);
-        if self.filter.upload(device, queue, frame) {
-            let (view, _) = self.filter.result().expect("just uploaded");
-            let mut renderer = self.render.renderer.write();
-            let smooth = wgpu::FilterMode::Linear;
-            match self.picture {
-                Some(id) => renderer.update_egui_texture_from_wgpu_texture(device, view, smooth, id),
-                None => self.picture = Some(renderer.register_native_texture(device, view, smooth)),
+    /// Tells the studio what is wanted and picks up what it has made.
+    fn update_picture(&mut self) {
+        self.studio.board.window.store(!self.hidden, Ordering::Relaxed);
+        if self.drawn != self.look {
+            self.drawn = self.look;
+            self.studio.ask(Ask::Style(self.look));
+        }
+        self.state = self.studio.board.state.lock().unwrap().clone();
+        if let Some((view, _, number)) = &*self.studio.board.picture.lock().unwrap() {
+            if *number != self.texture {
+                self.texture = *number;
+                let mut renderer = self.render.renderer.write();
+                let (device, smooth) = (&self.render.device, wgpu::FilterMode::Linear);
+                match self.picture {
+                    Some(id) => renderer.update_egui_texture_from_wgpu_texture(device, view, smooth, id),
+                    None => self.picture = Some(renderer.register_native_texture(device, view, smooth)),
+                }
             }
+        }
+        if let Some(due) = self.photo_due {
+            // A webcam's first pictures are dark, and the face has not been found yet.
+            let due = if self.is_demo() { due } else { due.max(self.opened + Duration::from_millis(1500)) };
+            match due.checked_duration_since(Instant::now()) {
+                Some(left) => self.ctx.request_repaint_after(left.min(Duration::from_millis(100))),
+                None => {
+                    self.photo_due = None;
+                    self.studio.ask(Ask::Photo(record::new_file(&self.folder(), "jpg")));
+                }
+            }
+        }
+        if self.recording().is_some() {
+            self.ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
 
-    fn update_picture(&mut self) {
-        let mut seen = self.demo_face;
-        let mut fresh = self.demo_face.is_some() && self.last_frame.elapsed().as_millis() > 30;
-        if fresh {
-            self.last_frame = Instant::now();
-        }
-        if let Some(camera) = &self.camera {
-            let mut frame = camera.shared.frame.lock().unwrap().clone();
-            let wanted = self.look.needs_person();
-            camera.shared.want_cutout.store(wanted, Ordering::Relaxed);
-            let cutout = if wanted { camera.shared.cutout.lock().unwrap().clone() } else { None };
-            if let Some(cutout) = cutout {
-                if cutout.frame.seq != self.last_seq {
-                    self.filter.set_person(&self.render.device, &self.render.queue, &cutout.mask);
-                }
-                frame = Some(cutout.frame);
-            } else {
-                self.filter.forget_person(&self.render.device, &self.render.queue);
-            }
-            let exact = self.look.is_exact();
-            camera.shared.want_exact.store(exact, Ordering::Relaxed);
-            if exact && !wanted {
-                let checked = camera.shared.checked.lock().unwrap().clone();
-                frame = checked.or(frame);
-            }
-            seen = *camera.shared.sighting.lock().unwrap();
-            if let Some(frame) = frame.filter(|f| f.seq != self.last_seq) {
-                fresh = true;
-                self.last_seq = frame.seq;
-                let dt = self.last_frame.elapsed().as_secs_f32().clamp(0.001, 0.5);
-                self.last_frame = Instant::now();
-                self.fps += (1.0 / dt - self.fps) * 0.05;
-                self.show(&frame);
-                self.steady.update(seen, dt);
-                // The light in a room changes slowly, so looking a few times a second is plenty.
-                if self.measured.elapsed() > Duration::from_millis(250) {
-                    self.measured = Instant::now();
-                    self.light_goal = Light::measure(&frame);
-                }
-                let first = self.light == Light::default();
-                let t = if first { 1.0 } else { 1.0 - (-dt / 1.2).exp() };
-                self.light = self.light.towards(self.light_goal, t);
-                self.framing.follow(seen.map(|s| s.face), self.look.framing, self.look.framing_close, dt);
-            }
-        }
-        let (face, presence) =
-            if self.demo_face.is_some() { (seen, 1.0) } else { (self.steady.face(), self.steady.presence) };
-        let viewer = self.virtual_camera.viewer().filter(|_| fresh);
-        // The window is also redrawn for things like the pointer moving. The picture stays then.
-        if !fresh && !self.redraw && self.drawn == self.look {
-            return;
-        }
-        (self.drawn, self.redraw) = (self.look, false);
-        let (device, queue) = (&self.render.device, &self.render.queue);
-        let scene = Scene { face, presence, light: self.light, view: self.framing.view() };
-        self.filter.render(device, queue, &self.look, &scene, viewer.is_some());
-        if let Some(viewer) = viewer {
-            self.filter.sent(device, |picture| viewer.write(picture));
-        }
+    fn picture_size(&self) -> Option<(u32, u32)> {
+        self.studio.board.picture.lock().unwrap().as_ref().map(|(_, size, _)| *size)
     }
 
     /// Loads a picture and crops it to the camera's shape.
     pub fn load_backdrop(&mut self, path: &Path) -> bool {
-        let (w, h) = self.filter.result().map_or((1280, 720), |(_, size)| size);
-        let (device, queue) = (&self.render.device, &self.render.queue);
-        self.redraw = true;
+        let (w, h) = self.picture_size().unwrap_or((1280, 720));
         match image::open(path) {
             Ok(picture) => {
                 let fitted = picture.resize_to_fill(w, h, image::imageops::FilterType::Triangle).into_rgba8();
-                self.filter.set_backdrop(device, queue, w, h, &fitted);
+                self.studio.ask(Ask::Backdrop(w, h, fitted.into_raw()));
                 self.settings.backdrop = Some(path.into());
                 self.backdrop_problem.clear();
                 true
@@ -314,10 +313,11 @@ impl App {
                 Wish::Blur => {
                     self.look.back = if self.look.back == Back::Blur { Back::Real } else { Back::Blur };
                 }
+                Wish::Photo => self.take_photo(),
+                Wish::Record => self.start_or_stop(),
                 Wish::Preset(i) => self.use_preset(i),
                 Wish::Quit => {
-                    self.settings.stay = false;
-                    self.saved.stay = false;
+                    self.quitting = true;
                     self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -325,7 +325,9 @@ impl App {
         if tray::SHOW.swap(false, Ordering::Relaxed) {
             self.set_hidden(false);
         }
+        let recording = self.recording().is_some();
         let Some(tray) = &mut self.tray else { return };
+        tray.show_recording(recording);
         tray.tick_boxes(self.look.on, self.look.back == Back::Blur);
         let keys = (self.settings.hotkeys, BUILT_IN.len() + self.settings.presets.len());
         if self.keys_for != Some(keys) {
@@ -333,24 +335,27 @@ impl App {
             self.keys_taken = !tray.listen(keys.0, keys.1);
         }
         let closing = self.ctx.input(|i| i.viewport().close_requested());
-        if closing && self.settings.stay && tray.is_there() {
+        // A recording goes on beside the clock, where the red icon and its menu can stop it.
+        let quitting = std::mem::take(&mut self.quitting);
+        if closing && !quitting && (self.settings.stay || recording) && tray.is_there() {
             self.ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.set_hidden(true);
         }
     }
 
-    /// While GlowCam is only an icon and no app is watching, the webcam and its light are off.
+    /// While GlowCam is only an icon and nothing needs the picture, the webcam and its light are off.
     fn mind_the_camera(&mut self) {
         if self.starts.demo {
             return;
         }
-        if !self.hidden || self.virtual_camera.viewer().is_some() {
+        let busy = self.photo_due.is_some() || self.recording().is_some();
+        if !self.hidden || busy || self.virtual_camera.is_watched() {
             self.needed = Instant::now();
             if self.camera.is_none() {
                 self.open_camera();
             }
         } else if self.needed.elapsed() > Duration::from_secs(3) || self.starts.hidden {
-            self.camera = None;
+            self.close_camera();
         }
         if self.hidden {
             self.ctx.request_repaint_after(Duration::from_millis(350));
@@ -379,22 +384,19 @@ impl App {
 }
 
 impl eframe::App for App {
-    /// Also runs while the window is minimised, so a call does not freeze when GlowCam is hidden.
+    /// Also runs while the window is hidden or Windows is locked, only less often. The picture has
+    /// its own thread, so it does not slow down.
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.answer();
-        self.virtual_camera.tick();
+        self.virtual_camera.tick(self.copies());
         self.mind_the_camera();
         self.update_picture();
         self.remember(false);
-        if self.demo_face.is_some() {
-            let wait = if self.virtual_camera.viewer().is_some() { 33 } else { 400 };
-            self.ctx.request_repaint_after(Duration::from_millis(wait));
-        }
     }
 
     fn on_exit(&mut self) {
         self.remember(true);
-        self.camera = None;
+        self.close_camera();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -411,21 +413,21 @@ impl eframe::App for App {
             let line = if self.is_demo() {
                 "Demo picture".to_owned()
             } else if self.camera.as_ref().is_some_and(|c| c.shared.tracker_broken.load(Ordering::Relaxed)) {
-                format!("{:.0} fps, face tracking is not working, so skin filters are off", self.fps)
+                format!("{:.0} fps, face tracking is not working, so skin filters are off", self.state.fps)
             } else if self.look.back != Back::Real
                 && self.camera.as_ref().is_some_and(|c| c.shared.cutout_broken.load(Ordering::Relaxed))
             {
-                format!("{:.0} fps, the background filter is not working, so everything is blurred or covered", self.fps)
+                format!("{:.0} fps, the background filter is not working, so everything is blurred or covered", self.state.fps)
             } else if self.look.needs_person()
                 && self.camera.as_ref().is_some_and(|c| c.shared.cutout_broken.load(Ordering::Relaxed))
             {
-                format!("{:.0} fps, finding your outline is not working, so the tan is off", self.fps)
-            } else if self.steady.presence > 0.5 {
-                format!("{:.0} fps, face found", self.fps)
+                format!("{:.0} fps, finding your outline is not working, so the tan is off", self.state.fps)
+            } else if self.state.presence > 0.5 {
+                format!("{:.0} fps, face found", self.state.fps)
             } else {
-                format!("{:.0} fps, looking for a face", self.fps)
+                format!("{:.0} fps, looking for a face", self.state.fps)
             };
-            if let (Some(id), Some((_, (w, h))), true) = (self.picture, self.filter.result(), status.is_empty()) {
+            if let (Some(id), Some((w, h)), true) = (self.picture, self.picture_size(), status.is_empty()) {
                 let room = ui.available_size() - egui::vec2(0.0, 26.0);
                 let scale = (room.x / w as f32).min(room.y / h as f32);
                 let size = egui::vec2(w as f32, h as f32) * scale;
@@ -433,7 +435,19 @@ impl eframe::App for App {
                     ui.add_space((room.y - size.y) * 0.5);
                     ui.add(egui::Image::new((id, size)).corner_radius(8.0));
                     ui.add_space(4.0);
-                    ui.label(RichText::new(line).color(Color32::from_gray(150)));
+                    ui.horizontal(|ui| {
+                        let count = self.photo_due.map(|t| t.saturating_duration_since(Instant::now()).as_secs_f32().ceil());
+                        if let Some(count) = count.filter(|c| *c > 0.0) {
+                            ui.label(RichText::new(format!("Photo in {count:.0}")).strong());
+                        }
+                        if let Some(recording) = self.recording() {
+                            let red = Color32::from_rgb(255, 80, 80);
+                            let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 5.0, red);
+                            ui.colored_label(red, format!("REC {}", crate::sidebar::clock(recording)));
+                        }
+                        ui.label(RichText::new(line).color(Color32::from_gray(150)));
+                    });
                 });
             } else {
                 let mut again = false;

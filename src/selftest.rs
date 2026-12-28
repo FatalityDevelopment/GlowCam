@@ -89,7 +89,8 @@ fn report(quick: bool) -> String {
         let frames = shared.frames.load(Ordering::Relaxed) - before;
         let _ = writeln!(out, "smooth motion {:.1} fps", frames as f64 / t.elapsed().as_secs_f64());
         exposure(Command::Value("Exposure", had.value));
-        exposure(Command::Auto("Exposure", had.auto.unwrap_or(false)));
+        // Left on automatic, even if a crash had left it otherwise.
+        exposure(Command::Auto("Exposure", had.auto.is_some()));
     }
     for c in shared.controls.lock().unwrap().iter() {
         let auto = if c.auto.is_some() { ", has auto" } else { "" };

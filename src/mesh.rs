@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn a_wall_is_not_a_face() {
-        let frame = Frame { width: 1280, height: 720, data: vec![128; 1280 * 720 * 4], seq: 1 };
+        let frame = Frame { width: 1280, height: 720, data: vec![128; 1280 * 720 * 4], seq: 1, time: 0 };
         let found = Found { face: FaceBox { x: 400.0, y: 200.0, w: 200.0, h: 260.0 }, points: demo::POINTS };
         let mut mapper = Mapper::new().unwrap();
         assert!(mapper.start(&frame, &found).unwrap().is_none());

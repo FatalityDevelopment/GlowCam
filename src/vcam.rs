@@ -29,6 +29,13 @@ use windows::core::{GUID, HSTRING, PCWSTR, w};
 const FILE: &str = "glowcam_vcam.dll";
 /// Windows adds its own words after this in the list of cameras.
 pub const CAMERA_NAME: &str = "GlowCam";
+/// Windows gives a camera to one app at a time, so each app can have a GlowCam of its own.
+pub const MOST: usize = 4;
+
+/// GlowCam, GlowCam 2, GlowCam 3 and so on.
+pub fn camera_name(index: usize) -> String {
+    if index == 0 { CAMERA_NAME.into() } else { format!("{CAMERA_NAME} {}", index + 1) }
+}
 
 type Problem = Box<dyn std::error::Error>;
 
@@ -170,19 +177,18 @@ struct Running {
 }
 
 impl Running {
-    fn start(problem: Arc<Mutex<String>>) -> Self {
+    fn start(name: String, problem: Arc<Mutex<String>>) -> Self {
         let (stop, stopped) = channel::<()>();
         let thread = std::thread::spawn(move || unsafe {
             let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_ok() {
-                match switch_on() {
+                match switch_on(&name) {
                     Ok(camera) => {
-                        problem.lock().unwrap().clear();
                         let _ = stopped.recv();
                         let _ = camera.Remove();
                         let _ = camera.Shutdown();
                     }
-                    Err(e) => *problem.lock().unwrap() = format!("The virtual camera did not start: {e}"),
+                    Err(e) => *problem.lock().unwrap() = format!("{name} did not start: {e}"),
                 }
                 let _ = MFShutdown();
             }
@@ -203,14 +209,14 @@ impl Drop for Running {
     }
 }
 
-fn switch_on() -> windows::core::Result<IMFVirtualCamera> {
+fn switch_on(name: &str) -> windows::core::Result<IMFVirtualCamera> {
     unsafe {
         // It lasts only while GlowCam runs, and only for the person who is signed in.
         let camera = MFCreateVirtualCamera(
             MFVirtualCameraType_SoftwareCameraSource,
             MFVirtualCameraLifetime_Session,
             MFVirtualCameraAccess_CurrentUser,
-            &HSTRING::from(CAMERA_NAME),
+            &HSTRING::from(name),
             &HSTRING::from(class()),
             None,
         )?;
@@ -224,10 +230,9 @@ pub struct VirtualCamera {
     pub setup: Setup,
     /// Why it is not working, or empty.
     pub problem: Arc<Mutex<String>>,
-    running: Option<Running>,
+    running: Vec<Running>,
     admin: Option<JoinHandle<Result<(), String>>>,
-    link: Option<Link>,
-    looked: Instant,
+    viewer: Viewer,
 }
 
 impl VirtualCamera {
@@ -235,30 +240,30 @@ impl VirtualCamera {
         Self {
             setup: setup(),
             problem: Arc::default(),
-            running: None,
+            running: Vec::new(),
             admin: None,
-            link: None,
-            looked: Instant::now(),
+            viewer: Viewer::default(),
         }
     }
 
-    pub fn is_on(&self) -> bool {
-        self.running.is_some()
+    pub fn count(&self) -> usize {
+        self.running.len()
     }
 
-    pub fn switch(&mut self, on: bool) {
+    /// Has this many cameras on. The ones that were on already are left alone, so nobody's call
+    /// is interrupted by adding one.
+    pub fn switch(&mut self, count: usize) {
         self.problem.lock().unwrap().clear();
-        self.link = None;
-        self.running = None;
-        if on {
-            self.running = Some(Running::start(self.problem.clone()));
+        self.running.truncate(count.min(MOST));
+        for i in self.running.len()..count.min(MOST) {
+            self.running.push(Running::start(camera_name(i), self.problem.clone()));
         }
     }
 
     /// Asks Windows for permission, in the background so the picture keeps moving.
     pub fn ask_admin(&mut self, what: &'static str, done: impl Fn() + Send + 'static) {
         if self.admin.is_none() {
-            self.switch(false);
+            self.switch(0);
             self.admin = Some(std::thread::spawn(move || {
                 let result = as_admin(what);
                 done();
@@ -272,24 +277,38 @@ impl VirtualCamera {
     }
 
     /// Picks up the answer to `ask_admin`.
-    pub fn tick(&mut self) {
+    pub fn tick(&mut self, count: usize) {
         if self.admin.as_ref().is_some_and(|t| t.is_finished()) {
             let result = self.admin.take().unwrap().join().unwrap_or_else(|_| Err("Setup stopped.".into()));
             self.setup = setup();
-            self.switch(result.is_ok() && self.setup == Setup::Ready);
+            self.switch(if result.is_ok() && self.setup == Setup::Ready { count } else { 0 });
             if let Err(e) = result {
                 *self.problem.lock().unwrap() = e;
             }
         }
     }
 
-    /// Where to send pictures, but only while an app is using the camera.
-    pub fn viewer(&mut self) -> Option<&Link> {
+    /// Whether an app is using one of the cameras.
+    pub fn is_watched(&mut self) -> bool {
+        self.viewer.find().is_some()
+    }
+}
+
+/// Notices when an app starts using a camera. All of them read the same pictures.
+#[derive(Default)]
+pub struct Viewer {
+    link: Option<Link>,
+    looked: Option<Instant>,
+}
+
+impl Viewer {
+    /// Where to send pictures, but only while an app is using a camera.
+    pub fn find(&mut self) -> Option<&Link> {
         if self.link.as_ref().is_some_and(|l| !l.has_reader()) {
             self.link = None;
         }
-        if self.link.is_none() && self.looked.elapsed() > Duration::from_millis(300) {
-            self.looked = Instant::now();
+        if self.link.is_none() && self.looked.is_none_or(|t| t.elapsed() > Duration::from_millis(300)) {
+            self.looked = Some(Instant::now());
             self.link = Link::open(NAME).ok().filter(Link::has_reader);
         }
         self.link.as_ref()
@@ -304,6 +323,12 @@ mod tests {
     fn the_camera_is_known_by_the_same_name_everywhere() {
         assert_eq!(class(), "{7F0C2A5E-93D1-4B86-A4F7-2D61C09BE8A3}");
         assert!(class_key().ends_with("CLSID\\{7F0C2A5E-93D1-4B86-A4F7-2D61C09BE8A3}"));
+    }
+
+    #[test]
+    fn every_copy_has_its_own_name() {
+        assert_eq!([0, 1, 3].map(camera_name), ["GlowCam", "GlowCam 2", "GlowCam 4"]);
+        assert!((0..MOST).all(|i| camera_name(i).starts_with(CAMERA_NAME)), "or GlowCam would film itself");
     }
 
     #[test]

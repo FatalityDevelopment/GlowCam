@@ -1,6 +1,7 @@
 //! What GlowCam remembers: a small text file in the person's own app data folder.
 
 use crate::filter::Look;
+use crate::sound::Mic;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,6 +38,12 @@ pub struct Settings {
     pub camera: Option<String>,
     pub controls: BTreeMap<String, Controls>,
     pub virtual_camera: bool,
+    /// How many GlowCam cameras there are, one for each app.
+    pub copies: usize,
+    pub mic: Mic,
+    pub photo_timer: bool,
+    /// Where photos and videos go, or none for the usual place.
+    pub folder: Option<PathBuf>,
     pub hotkeys: bool,
     /// Closing the window leaves GlowCam beside the clock.
     pub stay: bool,
@@ -51,6 +58,10 @@ impl Default for Settings {
             camera: None,
             controls: BTreeMap::new(),
             virtual_camera: true,
+            copies: 1,
+            mic: Mic::Usual,
+            photo_timer: false,
+            folder: None,
             hotkeys: true,
             stay: false,
         }
@@ -150,6 +161,8 @@ mod tests {
         settings.look.split = true;
         settings.backdrop = Some("C:\\pictures\\beach.png".into());
         settings.controls.entry("cam".into()).or_default().insert("Exposure".into(), Kept::Value(-5.0));
+        settings.mic = Mic::Chosen("mic".into());
+        settings.copies = 3;
         settings.keep(Preset { name: "Work".into(), look: Look::SOFT, backdrop: None });
         settings.keep(Preset { name: "Work".into(), look: Look::STUDIO, backdrop: None });
         settings.save(&path).unwrap();

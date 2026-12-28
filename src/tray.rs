@@ -20,6 +20,8 @@ pub enum Wish {
     Show,
     Filters,
     Blur,
+    Photo,
+    Record,
     /// The look with this place in the list.
     Preset(usize),
     Quit,
@@ -33,19 +35,26 @@ const DIGITS: [Code; 9] = [
 fn keys() -> Vec<(HotKey, Wish)> {
     let with = Some(Modifiers::CONTROL | Modifiers::ALT);
     let digits = DIGITS.iter().enumerate().map(|(i, code)| (HotKey::new(with, *code), Wish::Preset(i)));
-    let letters = [(HotKey::new(with, Code::KeyF), Wish::Filters), (HotKey::new(with, Code::KeyB), Wish::Blur)];
+    let letters = [
+        (Code::KeyF, Wish::Filters), (Code::KeyB, Wish::Blur), (Code::KeyP, Wish::Photo), (Code::KeyR, Wish::Record),
+    ];
+    let letters = letters.map(|(code, wish)| (HotKey::new(with, code), wish));
     letters.into_iter().chain(digits).collect()
 }
 
 pub struct Tray {
     pub wishes: Receiver<Wish>,
-    _icon: Option<TrayIcon>,
+    icon: Option<TrayIcon>,
     filters: CheckMenuItem,
     blur: CheckMenuItem,
+    record: MenuItem,
+    was_recording: bool,
     manager: Option<GlobalHotKeyManager>,
     /// The keys that are ours right now.
     held: Vec<HotKey>,
 }
+
+const START: &str = "Start recording";
 
 impl Tray {
     /// Must be made on the window's own thread.
@@ -62,15 +71,19 @@ impl Tray {
         let show = MenuItem::new("Show GlowCam", true, None);
         let filters = CheckMenuItem::new("Filters on", true, true, None);
         let blur = CheckMenuItem::new("Blur background", true, false, None);
+        let photo = MenuItem::new("Take a photo", true, None);
+        let record = MenuItem::new(START, true, None);
         let quit = MenuItem::new("Quit", true, None);
         let menu = Menu::new();
-        let line = PredefinedMenuItem::separator();
-        let _ = menu.append_items(&[&show, &filters, &blur, &line, &quit]);
+        let lines = [PredefinedMenuItem::separator(), PredefinedMenuItem::separator()];
+        let _ = menu.append_items(&[&show, &filters, &blur, &lines[0], &photo, &record, &lines[1], &quit]);
 
         let choices = [
             (show.id().clone(), Wish::Show),
             (filters.id().clone(), Wish::Filters),
             (blur.id().clone(), Wish::Blur),
+            (photo.id().clone(), Wish::Photo),
+            (record.id().clone(), Wish::Record),
             (quit.id().clone(), Wish::Quit),
         ];
         let say = teller(&tell);
@@ -100,15 +113,24 @@ impl Tray {
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
             .with_tooltip("GlowCam")
-            .with_icon(icon())
+            .with_icon(icon(false))
             .build()
             .ok();
-        Self { wishes, _icon: icon, filters, blur, manager: GlobalHotKeyManager::new().ok(), held: Vec::new() }
+        Self {
+            wishes,
+            icon,
+            filters,
+            blur,
+            record,
+            was_recording: false,
+            manager: GlobalHotKeyManager::new().ok(),
+            held: Vec::new(),
+        }
     }
 
     /// Whether there is an icon to come back from.
     pub fn is_there(&self) -> bool {
-        self._icon.is_some()
+        self.icon.is_some()
     }
 
     pub fn tick_boxes(&self, filters: bool, blur: bool) {
@@ -116,6 +138,19 @@ impl Tray {
             if item.is_checked() != on {
                 item.set_checked(on);
             }
+        }
+    }
+
+    /// The icon turns red while recording, so nobody is filmed without a sign of it.
+    pub fn show_recording(&mut self, on: bool) {
+        if self.was_recording == on {
+            return;
+        }
+        self.was_recording = on;
+        self.record.set_text(if on { "Stop recording" } else { START });
+        if let Some(icon_) = &self.icon {
+            let _ = icon_.set_icon(Some(icon(on)));
+            let _ = icon_.set_tooltip(Some(if on { "GlowCam is recording" } else { "GlowCam" }));
         }
     }
 
@@ -162,8 +197,18 @@ fn picture(size: u32) -> Vec<u8> {
     out
 }
 
-fn icon() -> Icon {
-    Icon::from_rgba(picture(32), 32, 32).expect("the sizes match")
+fn icon(recording: bool) -> Icon {
+    let mut rgba = picture(32);
+    if recording {
+        // A red dot in the corner, large enough to see at the size Windows draws it.
+        for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+            let far = ((i % 32) as f32 - 22.0).hypot((i / 32) as f32 - 22.0);
+            if far < 9.5 {
+                px.copy_from_slice(if far < 7.5 { &[235, 30, 40, 255] } else { &[255, 255, 255, 255] });
+            }
+        }
+    }
+    Icon::from_rgba(rgba, 32, 32).expect("the sizes match")
 }
 
 pub fn window_icon() -> egui::IconData {

@@ -133,7 +133,7 @@ mod tests {
         let first = detector.track(&demo::frame(1)).unwrap().expect("a face").face;
         let next = detector.track(&demo::frame(2)).unwrap().expect("still a face").face;
         assert!((first.x - next.x).abs() < 15.0 && (first.w - next.w).abs() < 25.0, "{first:?} {next:?}");
-        let empty = Frame { width: 1280, height: 720, data: vec![128; 1280 * 720 * 4], seq: 3 };
+        let empty = Frame { width: 1280, height: 720, data: vec![128; 1280 * 720 * 4], seq: 3, time: 0 };
         assert_eq!(detector.track(&empty).unwrap(), None);
     }
 
@@ -141,7 +141,7 @@ mod tests {
     fn finds_nothing_on_a_blank_wall() {
         for (width, height) in [(1280, 720), (640, 480)] {
             let data = vec![128; (width * height * 4) as usize];
-            let frame = Frame { width, height, data, seq: 1 };
+            let frame = Frame { width, height, data, seq: 1, time: 0 };
             assert_eq!(Detector::new().unwrap().track(&frame).unwrap(), None);
         }
     }

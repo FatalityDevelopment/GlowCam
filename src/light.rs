@@ -159,7 +159,7 @@ mod tests {
         let [r, g, b] = colour;
         let mut data = [b, g, r, 255].repeat(320 * 180);
         data[..320 * 9 * 4].copy_from_slice(&[lamp, lamp, lamp, 255].repeat(320 * 9));
-        Frame { width: 320, height: 180, data, seq: 1 }
+        Frame { width: 320, height: 180, data, seq: 1, time: 0 }
     }
 
     fn after(light: Light, colour: [u8; 3]) -> [f32; 3] {

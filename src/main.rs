@@ -9,10 +9,13 @@ mod filter;
 mod light;
 mod mesh;
 mod ml;
+mod record;
 mod segment;
 mod selftest;
 mod settings;
 mod sidebar;
+mod sound;
+mod studio;
 mod tray;
 mod vcam;
 

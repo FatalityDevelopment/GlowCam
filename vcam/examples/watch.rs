@@ -1,6 +1,6 @@
 //! Watches GlowCam's virtual camera for a few seconds and prints numbers.
 //!   watch          loads the camera file directly, so nothing has to be installed
-//!   watch device   finds the installed camera through Windows, as Zoom would
+//!   watch device   finds the installed camera through Windows, as Zoom would; `device 2` is GlowCam 2
 //! Add a file name to also save one picture as a .ppm.
 
 use glowcam_link::{CLSID, HEIGHT, WIDTH};
@@ -9,7 +9,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, IClassFactory};
 use windows::core::{GUID, Interface, PWSTR, Result};
 
-fn installed() -> Result<Option<IMFMediaSource>> {
+fn installed(wanted: &str) -> Result<Option<IMFMediaSource>> {
     unsafe {
         let mut want = None;
         MFCreateAttributes(&mut want, 1)?;
@@ -23,7 +23,7 @@ fn installed() -> Result<Option<IMFMediaSource>> {
             device.GetAllocatedString(&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &mut name, &mut length)?;
             let name = name.to_string().unwrap_or_default();
             println!("camera: {name}");
-            if name.starts_with("GlowCam") {
+            if name.split(" (").next() == Some(wanted) {
                 found = Some(device.ActivateObject()?);
             }
         }
@@ -47,8 +47,10 @@ fn main() -> Result<()> {
         MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
     }
     let source = if args.iter().any(|a| a == "device") {
-        let Some(source) = installed()? else {
-            println!("GlowCam is not in the list");
+        let number = args.iter().find(|a| a.parse::<u32>().is_ok());
+        let wanted = number.map_or("GlowCam".into(), |n| format!("GlowCam {n}"));
+        let Some(source) = installed(&wanted)? else {
+            println!("{wanted} is not in the list");
             return Ok(());
         };
         source

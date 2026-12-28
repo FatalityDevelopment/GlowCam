@@ -34,6 +34,8 @@ pub struct Frame {
     pub height: u32,
     pub data: Vec<u8>,
     pub seq: u64,
+    /// When it was taken, on Windows' own clock in 100 ns.
+    pub time: i64,
 }
 
 impl Frame {
@@ -258,13 +260,15 @@ fn run(
         .spawn(move || cut_out(&cut_state, &cut_rx, &*cut_done))
         .expect("a thread");
 
-    let exposure_was = shared.controls.lock().unwrap().iter().find(|c| c.name == "Exposure").and_then(|c| c.auto);
+    let auto_exposure = shared.controls.lock().unwrap().iter().any(|c| c.name == "Exposure" && c.auto.is_some());
     // The controls go back to how the person left them on this camera.
     let kept = kept.get(id);
     for control in shared.controls.lock().unwrap().iter() {
         let command = match kept.and_then(|k| k.get(control.name)) {
             Some(Kept::Auto) => Command::Auto(control.name, true),
             Some(Kept::Value(v)) => Command::Value(control.name, v.clamp(control.min, control.max)),
+            // A crash may have left it on what Smooth motion had chosen.
+            None if control.name == "Exposure" && control.auto.is_some() => Command::Auto(control.name, true),
             None => continue,
         };
         apply(&device, &[], &command);
@@ -274,7 +278,7 @@ fn run(
     let result = pump(shared, inbox, &**on_frame, &reader, &ready, &device, &face_tx, &cut_tx, watch_speed);
 
     // Other apps would be left with a dark webcam otherwise.
-    if exposure_was == Some(true) {
+    if auto_exposure {
         apply(&device, &shared.controls.lock().unwrap(), &Command::Auto("Exposure", true));
     }
     drop((face_tx, cut_tx));
@@ -340,15 +344,14 @@ fn pump(
             Err(RecvTimeoutError::Disconnected) => break,
         }
         // An empty frame comes back as an error, and just means "wait for the next one".
-        let Ok(bitmap) = reader
-            .TryAcquireLatestFrame()
-            .and_then(|f| f.VideoMediaFrame())
-            .and_then(|v| v.SoftwareBitmap())
-        else {
-            continue;
-        };
+        let Ok(newest) = reader.TryAcquireLatestFrame() else { continue };
+        let Ok(bitmap) = newest.VideoMediaFrame().and_then(|v| v.SoftwareBitmap()) else { continue };
+        // Some cameras count from another moment, so a time that cannot be right is not used.
+        let now = crate::record::now();
+        let time = newest.SystemRelativeTime().and_then(|t| t.Value()).map_or(now, |t| t.duration);
+        let time = if (0..5_000_000).contains(&(now - time)) { time } else { now };
         let seq = shared.frames.fetch_add(1, Ordering::Relaxed) + 1;
-        let frame = Arc::new(copy(&bitmap, seq)?);
+        let frame = Arc::new(copy(&bitmap, seq, time)?);
         *shared.frame.lock().unwrap() = Some(frame.clone());
         shared.status.lock().unwrap().clear();
         last = Instant::now();
@@ -419,7 +422,7 @@ fn choose_format(source: &MediaFrameSource, shared: &Shared) -> Result<()> {
     Ok(())
 }
 
-fn copy(bitmap: &SoftwareBitmap, seq: u64) -> Result<Frame> {
+fn copy(bitmap: &SoftwareBitmap, seq: u64, time: i64) -> Result<Frame> {
     let buffer = bitmap.LockBuffer(BitmapBufferAccessMode::Read)?;
     let plane = buffer.GetPlaneDescription(0)?;
     let reference = buffer.CreateReference()?;
@@ -434,7 +437,7 @@ fn copy(bitmap: &SoftwareBitmap, seq: u64) -> Result<Frame> {
     for y in 0..h {
         data.extend_from_slice(&bytes[plane.StartIndex as usize + y * plane.Stride as usize..][..w * 4]);
     }
-    Ok(Frame { width: w as u32, height: h as u32, data, seq })
+    Ok(Frame { width: w as u32, height: h as u32, data, seq, time })
 }
 
 fn track_faces(shared: &Shared, inbox: &Receiver<Arc<Frame>>, on_checked: &dyn Fn()) {
