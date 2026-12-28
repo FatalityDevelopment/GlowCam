@@ -3,8 +3,9 @@
 use crate::camera::Frame;
 use crate::face::Sighting;
 use eframe::wgpu;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Back {
     Real,
     Blur,
@@ -12,7 +13,8 @@ pub enum Back {
     Picture,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Look {
     pub on: bool,
     pub smoothing: f32,
@@ -31,6 +33,12 @@ pub struct Look {
     pub back: Back,
     pub back_blur: f32,
     pub back_colour: [f32; 3],
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self::NATURAL
+    }
 }
 
 impl Look {
@@ -91,6 +99,11 @@ impl Look {
             back_colour: self.back_colour,
             ..preset
         }
+    }
+
+    /// One of the person's own looks: this one brings its background along.
+    pub fn switched(self, preset: Self) -> Self {
+        Self { on: true, mirror: self.mirror, split: self.split, split_at: self.split_at, show_mask: self.show_mask, ..preset }
     }
 
     /// Must match `Settings` in filter.wgsl.

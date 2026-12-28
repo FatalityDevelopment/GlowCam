@@ -9,6 +9,9 @@ mod filter;
 mod ml;
 mod segment;
 mod selftest;
+mod settings;
+mod sidebar;
+mod tray;
 mod vcam;
 
 use eframe::{egui, egui_wgpu, wgpu};
@@ -26,17 +29,29 @@ fn main() -> eframe::Result {
         }
     }
     let demo = args.iter().any(|a| a == "--demo");
-    let blur = args.iter().any(|a| a == "--blur");
+    let start = app::Start {
+        demo,
+        blur: args.iter().any(|a| a == "--blur"),
+        hidden: args.iter().any(|a| a == "--hidden"),
+    };
+    if !demo && !tray::is_only_one(!start.hidden) {
+        return Ok(());
+    }
 
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("GlowCam")
+            .with_icon(tray::window_icon())
             .with_inner_size([1240.0, 720.0])
             .with_min_inner_size([760.0, 480.0]),
         ..Default::default()
     };
+    if start.hidden {
+        // The window library shows every window once. Off the screen, nobody sees that.
+        options.viewport = options.viewport.with_position([-20000.0, -20000.0]);
+    }
     if let egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         setup.power_preference = wgpu::PowerPreference::HighPerformance;
     }
-    eframe::run_native("GlowCam", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, demo, blur)))))
+    eframe::run_native("GlowCam", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, start)))))
 }

@@ -4,6 +4,8 @@
 use crate::detect::Detector;
 use crate::face::Sighting;
 use crate::segment::{self, Segmenter};
+use crate::settings::{Controls, Kept};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -129,6 +131,9 @@ pub struct Shared {
     pub cutouts: AtomicU64,
     pub cutout_micros: AtomicU64,
     pub cutout_broken: AtomicBool,
+    /// Every camera there is, as its name and Windows' id for it, and the one in use.
+    pub cameras: Mutex<Vec<(String, String)>>,
+    pub using: Mutex<String>,
     stop: AtomicBool,
 }
 
@@ -145,15 +150,20 @@ pub struct Camera {
 }
 
 impl Camera {
-    /// Opens the first colour camera. `on_frame` runs whenever there is something new to draw.
-    pub fn open(on_frame: impl Fn() + Send + Sync + 'static) -> Self {
+    /// Opens the wanted camera, or the first one if it is not plugged in. `kept` holds its controls
+    /// as they were left, by camera. `on_frame` runs whenever there is something new to draw.
+    pub fn open(
+        wanted: Option<String>,
+        kept: BTreeMap<String, Controls>,
+        on_frame: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         let on_frame: Arc<dyn Fn() + Send + Sync> = Arc::new(on_frame);
         let shared = Arc::new(Shared::default());
         *shared.status.lock().unwrap() = "Starting the camera…".into();
         let (commands, inbox) = channel();
         let state = shared.clone();
         let thread = std::thread::spawn(move || {
-            if let Err(e) = run(&state, &inbox, &on_frame) {
+            if let Err(e) = run(&state, &inbox, &on_frame, wanted.as_deref(), &kept) {
                 *state.status.lock().unwrap() = explain(&e);
                 on_frame();
             }
@@ -181,16 +191,26 @@ fn explain(e: &windows::core::Error) -> String {
     }
 }
 
-fn run(shared: &Arc<Shared>, inbox: &Receiver<Command>, on_frame: &Arc<dyn Fn() + Send + Sync>) -> Result<()> {
+fn run(
+    shared: &Arc<Shared>,
+    inbox: &Receiver<Command>,
+    on_frame: &Arc<dyn Fn() + Send + Sync>,
+    wanted: Option<&str>,
+    kept: &BTreeMap<String, Controls>,
+) -> Result<()> {
     let settings = MediaCaptureInitializationSettings::new()?;
     settings.SetStreamingCaptureMode(StreamingCaptureMode::Video)?;
     settings.SetMemoryPreference(MediaCaptureMemoryPreference::Cpu)?;
-    let Some(id) = real_camera()? else {
+    let cameras = real_cameras()?;
+    *shared.cameras.lock().unwrap() = cameras.clone();
+    let chosen = cameras.iter().find(|(_, id)| Some(id.as_str()) == wanted).or(cameras.first());
+    let Some((_, id)) = chosen else {
         *shared.status.lock().unwrap() = "No camera was found.".into();
         on_frame();
         return Ok(());
     };
-    settings.SetVideoDeviceId(&id)?;
+    *shared.using.lock().unwrap() = id.clone();
+    settings.SetVideoDeviceId(&HSTRING::from(id))?;
     let capture = MediaCapture::new()?;
     capture.InitializeWithSettingsAsync(&settings)?.join()?;
 
@@ -234,7 +254,19 @@ fn run(shared: &Arc<Shared>, inbox: &Receiver<Command>, on_frame: &Arc<dyn Fn() 
         .expect("a thread");
 
     let exposure_was = shared.controls.lock().unwrap().iter().find(|c| c.name == "Exposure").and_then(|c| c.auto);
-    let result = pump(shared, inbox, &**on_frame, &reader, &ready, &device, &face_tx, &cut_tx);
+    // The controls go back to how the person left them on this camera.
+    let kept = kept.get(id);
+    for control in shared.controls.lock().unwrap().iter() {
+        let command = match kept.and_then(|k| k.get(control.name)) {
+            Some(Kept::Auto) => Command::Auto(control.name, true),
+            Some(Kept::Value(v)) => Command::Value(control.name, v.clamp(control.min, control.max)),
+            None => continue,
+        };
+        apply(&device, &[], &command);
+    }
+    *shared.controls.lock().unwrap() = read_controls(&device);
+    let watch_speed = !kept.is_some_and(|k| k.contains_key("Exposure"));
+    let result = pump(shared, inbox, &**on_frame, &reader, &ready, &device, &face_tx, &cut_tx, watch_speed);
 
     // Other apps would be left with a dark webcam otherwise.
     if exposure_was == Some(true) {
@@ -261,11 +293,11 @@ fn pump(
     device: &VideoDeviceController,
     faces: &SyncSender<Arc<Frame>>,
     cutter: &SyncSender<Arc<Frame>>,
+    mut watch_speed: bool,
 ) -> Result<()> {
     let mut last = Instant::now();
     // In a dim room auto exposure can take this webcam from 30 to 7 fps. Unless the person has
     // chosen otherwise, that is noticed and Smooth motion is switched on for them.
-    let mut watch_speed = true;
     let (mut counted, mut since) = (0, Instant::now());
     while !shared.stop.load(Ordering::Relaxed) {
         let mut changed = false;
@@ -332,14 +364,16 @@ fn pump(
     Ok(())
 }
 
-/// The first camera that is not our own virtual one, which would only show GlowCam to itself.
-fn real_camera() -> Result<Option<HSTRING>> {
+/// Every camera but our own virtual one, which would only show GlowCam to itself.
+fn real_cameras() -> Result<Vec<(String, String)>> {
+    let mut cameras = Vec::new();
     for device in DeviceInformation::FindAllAsyncDeviceClass(DeviceClass::VideoCapture)?.join()? {
-        if !device.Name()?.to_string_lossy().starts_with(crate::vcam::CAMERA_NAME) {
-            return Ok(Some(device.Id()?));
+        let name = device.Name()?.to_string_lossy();
+        if device.IsEnabled()? && !name.starts_with(crate::vcam::CAMERA_NAME) {
+            cameras.push((name, device.Id()?.to_string_lossy()));
         }
     }
-    Ok(None)
+    Ok(cameras)
 }
 
 fn colour_source(capture: &MediaCapture) -> Result<Option<MediaFrameSource>> {

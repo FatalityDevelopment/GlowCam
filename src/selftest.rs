@@ -20,7 +20,7 @@ fn report(quick: bool) -> String {
     let Some((device, queue, gpu)) = headless() else {
         return "No graphics device was found.".into();
     };
-    let camera = Camera::open(|| {});
+    let camera = Camera::open(None, Default::default(), || {});
     let shared = &camera.shared;
     let began = Instant::now();
     while shared.frames.load(Ordering::Relaxed) == 0 && began.elapsed() < Duration::from_secs(10) {
