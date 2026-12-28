@@ -862,10 +862,27 @@ name = "glowcam"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "glowcam-link",
  "image",
  "rfd",
  "tract-onnx",
  "windows 0.101.0",
+]
+
+[[package]]
+name = "glowcam-link"
+version = "0.1.0"
+dependencies = [
+ "windows 0.101.0",
+]
+
+[[package]]
+name = "glowcam-vcam"
+version = "0.1.0"
+dependencies = [
+ "glowcam-link",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
 ]
 
 [[package]]

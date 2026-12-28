@@ -41,7 +41,7 @@ fn report(quick: bool) -> String {
             let face = *shared.sighting.lock().unwrap();
             let t = Instant::now();
             filter.upload(&device, &queue, &frame);
-            filter.render(&device, &queue, &Look::NATURAL, face, 1.0);
+            filter.render(&device, &queue, &Look::NATURAL, face, 1.0, false);
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
             times.push(t.elapsed().as_secs_f64() * 1000.0);
         }

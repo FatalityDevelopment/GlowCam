@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, s
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use windows::Devices::Enumeration::{DeviceClass, DeviceInformation};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Imaging::{BitmapBufferAccessMode, SoftwareBitmap};
 use windows::Media::Capture::Frames::{
@@ -171,6 +172,12 @@ fn run(shared: &Arc<Shared>, inbox: &Receiver<Command>, on_frame: &Arc<dyn Fn() 
     let settings = MediaCaptureInitializationSettings::new()?;
     settings.SetStreamingCaptureMode(StreamingCaptureMode::Video)?;
     settings.SetMemoryPreference(MediaCaptureMemoryPreference::Cpu)?;
+    let Some(id) = real_camera()? else {
+        *shared.status.lock().unwrap() = "No camera was found.".into();
+        on_frame();
+        return Ok(());
+    };
+    settings.SetVideoDeviceId(&id)?;
     let capture = MediaCapture::new()?;
     capture.InitializeWithSettingsAsync(&settings)?.join()?;
 
@@ -276,6 +283,16 @@ fn pump(
         on_frame();
     }
     Ok(())
+}
+
+/// The first camera that is not our own virtual one, which would only show GlowCam to itself.
+fn real_camera() -> Result<Option<HSTRING>> {
+    for device in DeviceInformation::FindAllAsyncDeviceClass(DeviceClass::VideoCapture)?.join()? {
+        if !device.Name()?.to_string_lossy().starts_with(crate::vcam::CAMERA_NAME) {
+            return Ok(Some(device.Id()?));
+        }
+    }
+    Ok(None)
 }
 
 fn colour_source(capture: &MediaCapture) -> Result<Option<MediaFrameSource>> {

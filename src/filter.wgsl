@@ -305,3 +305,25 @@ fn finish(in: Out) -> @location(0) vec4f {
     }
     return vec4f(clamp(c, vec3f(0.0), vec3f(1.0)), 1.0);
 }
+
+// The picture for other apps: brightness in the top two thirds, then blue and red differences side
+// by side at half size, which is the layout cameras use. Black bars keep the shape.
+@fragment
+fn nv12(in: Out) -> @location(0) vec4f {
+    let size = vec2f(1280.0, 720.0);
+    let given = vec2f(textureDimensions(src));
+    let at = floor(in.pos.xy);
+    let light = at.y < size.y;
+    let pair = vec2f(floor(at.x / 2.0), at.y - size.y);
+    let to = select(pair * 2.0 + 1.0, at + 0.5, light) / size;
+    let shape = (given.x / given.y) / (size.x / size.y);
+    let uv = (to - 0.5) * vec2f(max(1.0, 1.0 / shape), max(1.0, shape)) + 0.5;
+    var c = textureSampleLevel(src, samp, uv, 0.0).rgb;
+    if any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) { c = vec3f(0.0); }
+    let y = dot(c, vec3f(0.2126, 0.7152, 0.0722));
+    var v = 16.0 + 219.0 * y;
+    if !light {
+        v = 128.0 + 224.0 * select((c.r - y) / 1.5748, (c.b - y) / 1.8556, at.x % 2.0 < 0.5);
+    }
+    return vec4f(v / 255.0, 0.0, 0.0, 1.0);
+}

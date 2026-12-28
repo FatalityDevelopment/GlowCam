@@ -4,6 +4,7 @@ use crate::camera::{Camera, Command, Control, SMOOTH_EXPOSURE};
 use crate::face::{Sighting, Steady};
 use crate::filter::{Back, Filter, Look};
 use crate::demo;
+use crate::vcam::{Setup, VirtualCamera};
 use eframe::egui::{self, Color32, RichText, Slider};
 use eframe::{egui_wgpu, wgpu};
 use std::sync::atomic::Ordering;
@@ -21,6 +22,7 @@ pub struct App {
     last_frame: Instant,
     fps: f32,
     backdrop: Backdrop,
+    virtual_camera: VirtualCamera,
 }
 
 /// The picture shown behind you.
@@ -45,6 +47,7 @@ impl App {
             last_frame: Instant::now(),
             fps: 0.0,
             backdrop: Backdrop::default(),
+            virtual_camera: VirtualCamera::new(),
         };
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         if demo_mode {
@@ -54,6 +57,7 @@ impl App {
         } else {
             let ctx = cc.egui_ctx.clone();
             app.camera = Some(Camera::open(move || ctx.request_repaint()));
+            app.virtual_camera.switch(app.virtual_camera.setup == Setup::Ready);
         }
         app
     }
@@ -73,9 +77,10 @@ impl App {
 
     fn update_picture(&mut self) {
         let mut seen = self.demo_face;
+        let mut fresh = self.demo_face.is_some();
         if let Some(camera) = &self.camera {
             let mut frame = camera.shared.frame.lock().unwrap().clone();
-            let wanted = self.look.on && self.look.back != Back::Real;
+            let wanted = self.look.back != Back::Real;
             camera.shared.want_cutout.store(wanted, Ordering::Relaxed);
             let cutout = if wanted { camera.shared.cutout.lock().unwrap().clone() } else { None };
             if let Some(cutout) = cutout {
@@ -83,9 +88,12 @@ impl App {
                     self.filter.set_person(&self.render.device, &self.render.queue, &cutout.mask);
                 }
                 frame = Some(cutout.frame);
+            } else {
+                self.filter.forget_person(&self.render.device, &self.render.queue);
             }
             seen = *camera.shared.sighting.lock().unwrap();
             if let Some(frame) = frame.filter(|f| f.seq != self.last_seq) {
+                fresh = true;
                 self.last_seq = frame.seq;
                 let dt = self.last_frame.elapsed().as_secs_f32().clamp(0.001, 0.5);
                 self.last_frame = Instant::now();
@@ -96,7 +104,51 @@ impl App {
         }
         let (face, presence) =
             if self.demo_face.is_some() { (seen, 1.0) } else { (self.steady.face(), self.steady.presence) };
-        self.filter.render(&self.render.device, &self.render.queue, &self.look, face, presence);
+        let viewer = self.virtual_camera.viewer().filter(|_| fresh);
+        let (device, queue) = (&self.render.device, &self.render.queue);
+        self.filter.render(device, queue, &self.look, face, presence, viewer.is_some());
+        if let Some(viewer) = viewer {
+            self.filter.sent(device, |picture| viewer.write(picture));
+        }
+    }
+
+    fn other_apps(&mut self, ui: &mut egui::Ui) {
+        section(ui, "Use in Zoom and Discord");
+        let camera = &mut self.virtual_camera;
+        if camera.is_asking() {
+            ui.label("Waiting for Windows…");
+        } else if camera.setup == Setup::Ready {
+            let mut on = camera.is_on();
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut on, "Virtual camera").changed() {
+                    camera.switch(on);
+                }
+                let hint = "Takes GlowCam off Windows' list of cameras. You can set it up again later.";
+                if ui.small_button("Remove").on_hover_text(hint).clicked() {
+                    let ctx = ui.ctx().clone();
+                    camera.ask_admin("--remove-camera", move || ctx.request_repaint());
+                }
+            });
+            if on && camera.problem.lock().unwrap().is_empty() {
+                let in_use = camera.viewer().is_some();
+                ui.weak(if in_use { "An app is using it now." } else { "Pick GlowCam as the camera in your app." });
+            }
+        } else {
+            let (label, hint) = if camera.setup == Setup::Old {
+                ("Update virtual camera", "The camera was set up by another version of GlowCam.")
+            } else {
+                ("Set up virtual camera", "Adds GlowCam to Windows' list of cameras.")
+            };
+            if ui.button(label).on_hover_text(hint).clicked() {
+                let ctx = ui.ctx().clone();
+                camera.ask_admin("--install-camera", move || ctx.request_repaint());
+            }
+            ui.weak("Windows will ask for permission once.");
+        }
+        let problem = camera.problem.lock().unwrap();
+        if !problem.is_empty() {
+            ui.colored_label(Color32::from_rgb(240, 140, 120), problem.as_str());
+        }
     }
 
     /// Loads a picture and crops it to the camera's shape.
@@ -188,6 +240,7 @@ impl App {
         });
 
         self.background(ui);
+        self.other_apps(ui);
 
         let look = &mut self.look;
         section(ui, "View");
@@ -217,8 +270,17 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    /// Also runs while the window is minimised, so a call does not freeze when GlowCam is hidden.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.virtual_camera.tick();
         self.update_picture();
+        if self.demo_face.is_some() {
+            let wait = if self.virtual_camera.viewer().is_some() { 33 } else { 400 };
+            ctx.request_repaint_after(std::time::Duration::from_millis(wait));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::Panel::right("controls").exact_size(310.0).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| self.sidebar(ui));
         });
@@ -235,7 +297,7 @@ impl eframe::App for App {
             } else if self.look.back != Back::Real
                 && self.camera.as_ref().is_some_and(|c| c.shared.cutout_broken.load(Ordering::Relaxed))
             {
-                format!("{:.0} fps, the background filter is not working, so your real room is showing", self.fps)
+                format!("{:.0} fps, the background filter is not working, so everything is blurred or covered", self.fps)
             } else if self.steady.presence > 0.5 {
                 format!("{:.0} fps, face found", self.fps)
             } else {

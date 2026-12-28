@@ -8,6 +8,7 @@ mod face;
 mod filter;
 mod segment;
 mod selftest;
+mod vcam;
 
 use eframe::{egui, egui_wgpu, wgpu};
 
@@ -16,6 +17,12 @@ fn main() -> eframe::Result {
     if args.iter().any(|a| a == "--selftest") {
         selftest::run(args.iter().any(|a| a == "--quick"));
         return Ok(());
+    }
+    // GlowCam starts itself with these, after Windows has asked for permission.
+    for (name, job) in [("--install-camera", vcam::install as fn() -> _), ("--remove-camera", vcam::remove)] {
+        if args.iter().any(|a| a == name) {
+            std::process::exit(if job().is_ok() { 0 } else { 1 });
+        }
     }
     let demo = args.iter().any(|a| a == "--demo");
 
